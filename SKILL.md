@@ -32,7 +32,7 @@ description: Use when 执行/输出/审查/优化 SQL 前：先识别意图再�
 
 **output（生成脚本，AI 不执行）：**
 
-1. 可以正常输出完整脚本；多表、多日、多批次比较用 `WITH ... AS` 分步：每一步先过滤/聚合、显式列字段，再在后续步骤按连接键关联，避免原表被反复扫描、避免同一原表直接用多个别名自连接。
+1. 可以正常输出完整脚本，但同表引用次数是硬约束：**同一张原表在一份脚本里被引用 ≥2 次即判 WARN**（`SAME-TABLE-MULTI-REF-OUTPUT`），自连接、多日 CTE、多日 UNION 分支一律算——`WITH` 只是 CTE，不保证物化，目标库可以内联后把原表扫两遍。合规写法是**单次扫描 + 条件聚合**（`CASE WHEN` 分列），或按日/按批分次查询后在本机关联。
 2. **禁止笛卡尔积**：所有 JOIN 必须有 `ON`/`USING`，禁止 `CROSS JOIN`、无连接条件的逗号 FROM。
 3. 不要照抄特定数据库专属 hint（如 Oracle `/*+ materialize */`）；如目标库方言有 CTE 物化/内联差异，用注释写明，并说明小批量分次执行也能达到同样效果。
 4. 写操作脚本（UPDATE/DELETE/INSERT/DDL/DCL）必须注明：预计影响行数、事务边界（BEGIN/COMMIT/ROLLBACK）、备份与回滚方案；无 WHERE 的 UPDATE/DELETE 属于高风险，必须显式提示。
@@ -50,6 +50,8 @@ python scripts/audit_sql.py --command "python run_sql.py query.sql"
 ```
 
 退出码：`0` = PASS，`1` = WARN（需人工确认），`2` = BLOCKED（不得执行），`3` = 用法/读取错误。
+output 路径的 `0` 在文本里打印为 `OUTPUT_PASS`：只代表**脚本输出规则**通过，不代表可执行；脚本要被执行，必须先改走 `--intent execute` 重新审计。
+`--json` 另带四个机器可读字段：`verdict_label`（`OUTPUT_PASS` 或原 verdict）、`execution_approved`（仅 execute 路径无命中时为 true）、`requires_execute_audit`（其取反）、`approval_scope`（恒为 `static-redlines-only`）。
 脚本只做静态词法/结构审计（不限数据库类型，不需要数据库连接）；无法解析的动态拼接、存储过程内部逻辑仍需人工补充审计。
 
 ## 判定分级（所有语句类型都审）
@@ -58,7 +60,7 @@ python scripts/audit_sql.py --command "python run_sql.py query.sql"
 |---|---|---|---|
 | BLOCKED | 禁止执行 / 禁止输出 | 命中即停，不得改写后偷偷执行 | 禁止产出这类脚本，先改写法 |
 | WARN | 需使用人员确认后才能继续 | 说明命中项、原因、风险、优化方案并获确认 | 输出时附风险提示与前置要求 |
-| PASS | 可继续 | 允许执行（仍建议小批量分次） | 允许输出 |
+| PASS / OUTPUT_PASS | 可继续 | 允许执行（仅静态红线；仍建议小批量分次） | `OUTPUT_PASS`：允许输出，但**执行安全未认证** |
 
 ### 两种模式共同 BLOCKED
 
@@ -75,8 +77,8 @@ python scripts/audit_sql.py --command "python run_sql.py query.sql"
 ### output 路径专属
 
 - BLOCKED：只有笛卡尔积类写法（见上）。
-- WARN：`SELECT *`；同一原表多次直接引用（自连接/多日别名）但没有用 `WITH ... AS` 分步；多表直接 JOIN 未用 `WITH`；多日 `IN`/OR；无过滤扫描；任何写操作（有 WHERE 也必须注明事务/回滚/影响行数预估，无 WHERE 标注高风险）；DDL/DCL/过程调用/未知语句。
-- 合规写法示例（output 路径）：
+- WARN：`SELECT *`；**同一张原表被引用 ≥2 次（不论是否用 `WITH` 包住；自连接、多日 CTE、多日 UNION 分支都算，规则号 `SAME-TABLE-MULTI-REF-OUTPUT`）**；多表直接 JOIN 未用 `WITH`；多日 `IN`/OR；无过滤扫描；任何写操作（有 WHERE 也必须注明事务/回滚/影响行数预估，无 WHERE 标注高风险）；DDL/DCL/过程调用/未知语句。
+- 反例（判 WARN，不再是 PASS——`WITH` 不保证物化，目标库可内联后把原表扫两遍）：
 
 ```sql
 WITH d1 AS (
@@ -89,7 +91,40 @@ FROM d1 JOIN d2 ON d2.def2 = d1.def2
 WHERE COALESCE(d1.dfmc, '#') <> COALESCE(d2.dfmc, '#');
 ```
 
-如果目标库会内联 CTE 导致重复扫描，改用单次扫描条件聚合，或按日分两次小批量执行后在本机比较。
+- 合规写法（单次扫描 + 条件聚合，原表只碰一次）：
+
+```sql
+SELECT def2,
+       MAX(CASE WHEN dayidx = '2026-12-22' THEN dfmc END) AS dfmc_22,
+       MAX(CASE WHEN dayidx = '2026-12-23' THEN dfmc END) AS dfmc_23
+FROM yfkxsb_b
+WHERE dayidx IN ('2026-12-22', '2026-12-23')
+GROUP BY def2
+HAVING COALESCE(MAX(CASE WHEN dayidx = '2026-12-22' THEN dfmc END), '#')
+    <> COALESCE(MAX(CASE WHEN dayidx = '2026-12-23' THEN dfmc END), '#');
+```
+
+多日 `IN` 本身仍会命中 `MULTI-DAY-OUTPUT` 的 WARN，这是可接受的：一次扫描远优于两次扫描再 JOIN。若表极大且分区键就是日期，改为按日分两次小批量查询、取回本机后比较。
+
+## 交付脚本：执行前置声明
+
+交付给使用人员的 `.sql` 要带脚本头声明（WARN、BLOCKED、`OUTPUT_PASS` 都必须带）：
+
+```bash
+python scripts/audit_sql.py --file report.sql --intent output --emit-header                    # 只打印声明
+python scripts/audit_sql.py --file report.sql --intent output --header-out report.audited.sql  # 写出带声明副本
+```
+
+声明形如：
+
+```sql
+-- SQL-AUDIT: WARN [SAME-TABLE-MULTI-REF-OUTPUT] 意图=output
+-- 执行安全：未认证（output 只审脚本写法）；WARN 与 OUTPUT_PASS 都不等于可执行
+-- 执行前必须：python scripts/audit_sql.py --file report.sql --intent execute
+-- 本声明由 sql-audit 生成，改动 SQL 后需重新审计
+```
+
+审计器本身只读，**不修改被审计的原文件**；`--header-out` 指向输入文件会被拒绝（退出码 3）。声明里不放行号（行号随编辑漂移），只放规则号与重审命令，拿到脚本的人可原样复现审计；`--json` 时声明以 `header` 数组返回，便于交付流程自动拼接。
 
 ## 自动识别“是否为执行 SQL 的操作”
 
@@ -99,24 +134,31 @@ WHERE COALESCE(d1.dfmc, '#') <> COALESCE(d2.dfmc, '#');
 - 不是执行 SQL 的命令（编辑、`cat`、写文件、git 等）直接放行。
 - 识别为执行 SQL 时提取 SQL（命令中的 SQL 字面量、heredoc、`.sql` 文件、脚本内 `.execute("...")` 字面量）并按 execute 路径审计：BLOCKED 拦截（`deny`）；WARN 不直接执行、要求确认（`ask`）；PASS 静默放行；无法提取 SQL 默认拦截（需先审计；显式设 `SQL_AUDIT_ALLOW_UNPARSED=1` 才放行）。
 - 可通过环境变量 `SQL_AUDIT_EXEC_PATTERNS`（`:` 分隔正则）追加项目自定义的执行入口。
-- 手动自检：`python scripts/sql_guard_hook.py --command "<命令>" [--cwd <目录>]`（非 Hook 环境用此方式，或先提取 SQL 再跑 `audit_sql.py`）。
-- `hooks/claude_code_hooks.json` 为 Claude Code 示例，把其中 `C:/path/to/sql-audit` 替换为本技能实际目录后合并到项目的 `.claude/settings.json`；其他 Agent 若没有同类命令 Hook，就用上面的手动自检方式兜底。
+- 手动自检：`python scripts/sql_guard_hook.py --command "<命令>" [--cwd <目录>]`（非 Hook 环境用此方式，或先提取 SQL 再跑 `audit_sql.py`）。手动模式的退出码就是结论：`0` PASS / `1` WARN / `2` BLOCKED。
+- **适配层只翻译协议，不重复审计逻辑。** 同一份 stdin 输入可用 `--format` 切换输出方言：`claude-code`（默认，`hookSpecificOutput` JSON，退出码恒 0）、`generic-json`（`{"decision": "allow|ask|deny", "reason": ...}`）、`exit-code`（stdout 空、原因走 stderr，退出码 0 放行 / 1 需确认 / 2 拒绝）。非 Claude Code 的 harness 只要能把命令字符串或含 `command`/`cwd` 的 JSON 喂进来，就能复用全部审计规则。
+- `hooks/claude_code_hooks.json` 是 Claude Code 的就绪配置：替换 `C:/path/to/sql-audit` 为技能实际目录后合并进项目的 `.claude/settings.json`。注意它的 `matcher` 是 `"Bash"`，**只覆盖 Bash 工具里的命令**；执行若发生在别的工具（MCP 数据库服务器、其他 Agent 的执行工具）不会触发。各 harness 的接法、方言对照表与自检命令见 `hooks/README.md`。
+- 具体某家 harness 的配置文件字段以该产品当前文档为准；本技能不预置未经验证的第三方配置模板，避免「看起来接上了、实际静默失效」。
 
-无法挂钩子时，任何将要执行的 SQL 都必须先跑一次 `scripts/audit_sql.py --intent execute`。
+**没有钩子的环境必须明确降级，不能假装已拦截。** harness 不支持外部命令钩子时，既没有自动拦截也没有告警：每次执行前手动跑 `scripts/audit_sql.py --file <sql> --intent execute` 并把输出贴出来，交付时用 `--emit-header` 把结论写进脚本头。没有 hook 就等于控制点在人，不能声称“已拦截”。
 
-## 工作区规则文件（可选）
+## 工作区规则文件（声明层，可选）
 
 ```bash
-python scripts/ensure_agents_rule.py --workspace .                      # 默认只读检查：PRESENT / NEEDS_ADD / NO_FILE
-python scripts/ensure_agents_rule.py --workspace . --apply              # 对已有 AGENTS.md 追加规则并自动备份
-python scripts/ensure_agents_rule.py --workspace . --apply --create     # 文件不存在时新建
+python scripts/ensure_agents_rule.py --workspace .                   # 默认只读：PRESENT / NEEDS_UPDATE / NEEDS_ADD / NO_FILE
+python scripts/ensure_agents_rule.py --workspace . --ensure          # 补齐：缺则追加、旧版则原地替换，写前备份
+python scripts/ensure_agents_rule.py --workspace . --ensure --create # 文件不存在时才新建
 ```
 
-默认不改任何文件（退出码 0=已存在，1=需要处理，2=错误，如磁盘根目录/二进制/UTF-16 文件）；`--apply` 写入前备份为 `<原文件>.bak-YYYYmmdd-HHMMSS`，保留原文件编码（UTF-8/GBK 均可），目标文件不存在时必须显式 `--apply --create`。规则声明引用技能名 `sql-audit`，写成后仍需 AI 实际加载技能才生效。
+状态与退出码：`PRESENT`=0（已是最新，或检测到手写规则无法判版本、未改动）、`NEEDS_UPDATE`=1（规则块版本落后，`--ensure` 原地替换）、`NEEDS_ADD`=1（缺规则块）、`NO_FILE`=1（不存在，新建必须显式 `--ensure --create`）、`2`=错误（磁盘根目录、二进制/UTF-16、标记写了 BEGIN 缺 END 等）。`--apply` 是 `--ensure` 的兼容别名。
+
+规则块带 `<!-- SQL-AUDIT-RULE:VERSION N -->` 版本号，所以技能升级后旧块会被识别为 `NEEDS_UPDATE` 并刷新，而不是被当成“已存在”跳过；替换只动 BEGIN..END 之间，文件其余内容和原编码（UTF-8/GBK）、BOM、换行风格都保留，备份为 `<原文件>.bak-YYYYmmdd-HHMMSS`。手写规则（不含标记）只报 `PRESENT` 不改写。
+
+**这是声明层，不是门禁**：写进 AGENTS.md 的规则不会拦截任何命令，能不能生效取决于 AI 是否加载了本技能并照做；真正的自动拦截只有 `scripts/sql_guard_hook.py` 挂成的 PreToolUse 钩子。没挂 hook 的环境必须逐条手动审计，不能声称“已拦截”。
 
 ## 执行纪律
 
 - 审计是执行/输出前的强制前置步骤，不是出问题后的解释。
+- **任何 WARN 都不等于执行安全，`OUTPUT_PASS` 也不等于。** 脚本要被执行，必须重新跑一次 `--intent execute`；`execution_approved` / `requires_execute_audit` / `approval_scope` 是这个判定的机器可读版本，`approval_scope` 恒为 `static-redlines-only`——行数、锁、账号权限、运行时长都不在覆盖范围。
 - 用户催促“先跑一下看看”不能跳过审计；BLOCKED 时只能说明命中项、原因、风险与可选优化，交使用人员决定。
 - 使用人员确认修改方案后，对**新** SQL 重新审计；不得在未重新审计的情况下执行改写后的 SQL。
 - 审计只覆盖文本可见的 SQL；动态拼接、存储过程/函数内部、视图定义、触发器内部逻辑需要显式提供定义或由使用人员确认，不能默认为安全。
@@ -128,11 +170,13 @@ ZIP 只打包技能目录本身，禁止把任何工作区的 `AGENTS.md` / `CLA
 ```text
 sql-audit/
 ├── SKILL.md
+├── README.md
 ├── scripts/
 │   ├── audit_sql.py
 │   ├── sql_guard_hook.py
 │   └── ensure_agents_rule.py
 ├── hooks/
+│   ├── README.md
 │   └── claude_code_hooks.json
 └── tests/
     └── test_audit.py

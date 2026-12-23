@@ -6,8 +6,15 @@ Detects whether a shell command is about to execute SQL (DB client CLI, driver
 audits the extracted SQL in "execute" intent.
 
 Modes:
-  * stdin JSON (Claude Code PreToolUse hook): emits hookSpecificOutput JSON.
-  * --command "<cmd>" [--cwd DIR]: manual check, prints audit result.
+  * stdin JSON (Claude Code PreToolUse hook by default): emits hookSpecificOutput
+    JSON. Same payload in, different dialect out via --format:
+      claude-code  : Claude Code hookSpecificOutput JSON, exit code always 0.
+      generic-json : {"decision": "allow|ask|deny", "reason": "..."}, exit 0.
+      exit-code    : stdout empty, reason on stderr, exit 0 allow / 1 ask / 2 deny.
+  * --command "<cmd>" [--cwd DIR]: manual check, prints audit result and returns
+    0 PASS / 1 WARN / 2 BLOCKED — usable directly as a generic adapter.
+
+The audit rules live only here; harness adapters must not re-implement them.
 
 Environment:
   SQL_AUDIT_ALLOW_UNPARSED=1   allow when execution is detected but SQL text
@@ -470,6 +477,24 @@ def _hook_json(decision: str, reason: str) -> str:
     return json.dumps(payload, ensure_ascii=False)
 
 
+# Output dialects for stdin mode. The audit logic is identical; only the
+# transport differs so that a harness other than Claude Code can consume it.
+#   claude-code  : Claude Code PreToolUse JSON on stdout, exit code always 0.
+#   generic-json : {"decision": "allow|ask|deny", "reason": "..."} on stdout.
+#   exit-code    : nothing on stdout, reason on stderr, exit 0 allow / 1 ask / 2 deny.
+HOOK_FORMATS = ("claude-code", "generic-json", "exit-code")
+_EXIT_BY_DECISION = {"allow": 0, "ask": 1, "deny": 2}
+
+
+def _emit_decision(decision: str, reason: str, output_format: str) -> None:
+    if output_format == "claude-code":
+        print(_hook_json(decision, reason))
+    elif output_format == "generic-json":
+        print(json.dumps({"decision": decision, "reason": reason}, ensure_ascii=False))
+    else:  # exit-code
+        print(reason, file=sys.stderr)
+
+
 def _summary_reason(result: audit_sql.AuditResult, max_items: int = 4) -> str:
     head = f"sql-audit 审计结论：{result.verdict}（意图 {result.intent}）"
     items = []
@@ -497,7 +522,7 @@ def _audit_guard(command: str, cwd: Optional[str]) -> tuple[bool, Optional[audit
     return True, result, reasons, frags
 
 
-def run_hook_stdin() -> int:
+def run_hook_stdin(output_format: str = "claude-code") -> int:
     raw = sys.stdin.read()
     if not raw.strip():
         return 0
@@ -521,20 +546,20 @@ def run_hook_stdin() -> int:
         return 0
     if result is None:
         allow_unparsed = os.environ.get("SQL_AUDIT_ALLOW_UNPARSED", "") in ("1", "true", "TRUE", "yes")
-        msg = ("sql-audit: 识别到 SQL 执行操作但无法静态提取 SQL 文本（"
-               + "; ".join(reasons[:3]) + "）。请先审计 SQL 文件/字面量，再执行；"
-               "确需放行可设置 SQL_AUDIT_ALLOW_UNPARSED=1。")
-        if allow_unparsed:
-            print(_hook_json("allow", msg))
-        else:
-            print(_hook_json("deny", msg))
-        return 0
+        decision = "allow" if allow_unparsed else "deny"
+        reason = ("sql-audit: 识别到 SQL 执行操作但无法静态提取 SQL 文本（"
+                  + "; ".join(reasons[:3]) + "）。请先审计 SQL 文件/字面量，再执行；"
+                  "确需放行可设置 SQL_AUDIT_ALLOW_UNPARSED=1。")
+        _emit_decision(decision, reason, output_format)
+        return _EXIT_BY_DECISION[decision] if output_format == "exit-code" else 0
 
     if result.verdict == "PASS":
         return 0
     decision = "deny" if result.verdict == "BLOCKED" else "ask"
     reason = _summary_reason(result)
-    print(_hook_json(decision, reason))
+    _emit_decision(decision, reason, output_format)
+    if output_format == "exit-code":
+        return _EXIT_BY_DECISION[decision]
     return 0
 
 
@@ -543,10 +568,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--command", help="Manual mode: command text to classify/audit")
     parser.add_argument("--cwd", help="Working directory used to resolve referenced files")
     parser.add_argument("--json", action="store_true", help="Manual mode: print JSON")
+    parser.add_argument("--format", choices=HOOK_FORMATS, default="claude-code",
+                        help="stdin mode output dialect for harnesses other than Claude Code "
+                             "(claude-code | generic-json | exit-code; default claude-code)")
     args = parser.parse_args(argv)
 
     if args.command is None or args.command == "-":
-        return run_hook_stdin()
+        return run_hook_stdin(args.format)
 
     command = args.command
     is_exec, result, reasons, frags = _audit_guard(command, args.cwd)

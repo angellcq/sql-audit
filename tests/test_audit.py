@@ -66,7 +66,9 @@ class AuditModesTests(unittest.TestCase):
         self.assertEqual(r.verdict, "BLOCKED")
         self.assertTrue(any(c.startswith("SAME-TABLE-MULTI-REF") for c in codes(r)), codes(r))
 
-    def test_output_two_day_cte_passes(self):
+    def test_output_two_day_cte_warns_not_passes(self):
+        """Two CTEs on the same base table must WARN: WITH is not a
+        materialization guarantee, so output PASS would be a false assurance."""
         sql = (
             "WITH d1 AS (\n"
             "    SELECT def2, dfmc FROM yfkxsb_b WHERE dayidx = '2026-12-22'\n"
@@ -78,7 +80,66 @@ class AuditModesTests(unittest.TestCase):
             "WHERE COALESCE(d1.dfmc, '#') <> COALESCE(d2.dfmc, '#');\n"
         )
         r = audit_sql.audit_sql(sql, intent="output")
+        self.assertEqual(r.verdict, "WARN", codes(r))
+        self.assertIn("SAME-TABLE-MULTI-REF-OUTPUT", codes(r))
+        self.assertFalse(any(f.level == "BLOCKED" for f in r.findings))
+
+    def test_output_union_branches_same_table_warn(self):
+        sql = (
+            "SELECT def2 FROM t WHERE dayidx = '2026-12-22'\n"
+            "UNION ALL\n"
+            "SELECT def2 FROM t WHERE dayidx = '2026-12-23'"
+        )
+        r = audit_sql.audit_sql(sql, intent="output")
+        self.assertEqual(r.verdict, "WARN", codes(r))
+        self.assertIn("SAME-TABLE-MULTI-REF-OUTPUT", codes(r))
+
+    def test_output_single_table_single_ref_still_passes(self):
+        r = audit_sql.audit_sql(
+            "SELECT def2, dfmc FROM t WHERE dayidx = '2026-12-22'", intent="output")
         self.assertEqual(r.verdict, "PASS", codes(r))
+
+    def test_output_pass_label_is_output_pass(self):
+        r = audit_sql.audit_sql(
+            "SELECT def2 FROM t WHERE dayidx = '2026-12-22'", intent="output")
+        self.assertEqual(r.verdict, "PASS")
+        self.assertEqual(r.verdict_label, "OUTPUT_PASS")
+        self.assertFalse(r.execution_approved)
+        self.assertTrue(r.requires_execute_audit)
+
+    def test_execute_pass_is_the_only_approved_state(self):
+        clean = "SELECT a FROM t WHERE dayidx = '2026-12-22'"
+        r_exec = audit_sql.audit_sql(clean, intent="execute")
+        self.assertEqual(r_exec.verdict, "PASS")
+        self.assertEqual(r_exec.verdict_label, "PASS")
+        self.assertTrue(r_exec.execution_approved)
+        self.assertFalse(r_exec.requires_execute_audit)
+
+        r_warn = audit_sql.audit_sql(
+            "SELECT a.id FROM t a JOIN u b ON a.id = b.id WHERE a.dayidx = '2026-12-22'",
+            intent="execute")
+        self.assertEqual(r_warn.verdict, "WARN", codes(r_warn))
+        self.assertFalse(r_warn.execution_approved)
+        self.assertTrue(r_warn.requires_execute_audit)
+
+    def test_json_carries_approval_fields(self):
+        r = audit_sql.audit_sql(
+            "SELECT def2 FROM t WHERE dayidx = '2026-12-22'", intent="output")
+        d = r.to_dict()
+        self.assertEqual(d["verdict"], "PASS")
+        self.assertEqual(d["verdict_label"], "OUTPUT_PASS")
+        self.assertFalse(d["execution_approved"])
+        self.assertTrue(d["requires_execute_audit"])
+        self.assertEqual(d["approval_scope"], "static-redlines-only")
+
+    def test_schema_qualified_same_basename_counts_as_duplicate(self):
+        """Known limitation, pinned on purpose: _unquote_ident keeps only the
+        last identifier part, so s1.t and s2.t collapse to the same name. The
+        auditor errs toward a warning; do not 'fix' this into a blind spot."""
+        sql = "SELECT a.id FROM s1.t a JOIN s2.t b ON a.id = b.id"
+        r = audit_sql.audit_sql(sql, intent="output")
+        self.assertEqual(r.verdict, "WARN", codes(r))
+        self.assertIn("SAME-TABLE-MULTI-REF-OUTPUT", codes(r))
 
     def test_select_star_execute_blocked_output_warn(self):
         sql = "SELECT * FROM t WHERE dayidx = '2026-12-22'"
@@ -367,18 +428,29 @@ class HookStdinTests(unittest.TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
-    def _run(self, payload: dict, env_extra: dict | None = None) -> tuple[int, str]:
+    def _run(self, payload: dict, env_extra: dict | None = None,
+             extra_args: list[str] | None = None) -> tuple[int, str]:
         env = os.environ.copy()
         env.pop("SQL_AUDIT_ALLOW_UNPARSED", None)
         if env_extra:
             env.update(env_extra)
         proc = subprocess.run(
-            [sys.executable, self.script],
+            [sys.executable, self.script] + list(extra_args or []),
             input=json.dumps(payload, ensure_ascii=False),
             capture_output=True, text=True, encoding="utf-8", errors="replace",
             env=env, timeout=30,
         )
         return proc.returncode, proc.stdout
+
+    def _run_full(self, payload: dict, extra_args: list[str]) -> subprocess.CompletedProcess:
+        env = os.environ.copy()
+        env.pop("SQL_AUDIT_ALLOW_UNPARSED", None)
+        return subprocess.run(
+            [sys.executable, self.script] + extra_args,
+            input=json.dumps(payload, ensure_ascii=False),
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            env=env, timeout=30,
+        )
 
     def _payload(self, command: str) -> dict:
         return {
@@ -449,6 +521,57 @@ class HookStdinTests(unittest.TestCase):
             [sys.executable, self.script], input="not json",
             capture_output=True, text=True, timeout=30,
         )
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(proc.stdout.strip(), "")
+
+    # -- --format dialects: same audit logic, different transport ------------
+
+    def test_exit_code_format_maps_warn_to_1(self):
+        cmd = 'psql -c "UPDATE t SET a = 1 WHERE dayidx = \'2026-12-22\'"'
+        proc = self._run_full(self._payload(cmd), ["--format", "exit-code"])
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertEqual(proc.stdout.strip(), "")
+        self.assertIn("WARN", proc.stderr)
+
+    def test_exit_code_format_maps_blocked_to_2(self):
+        cmd = 'sqlcmd -S s -Q "SELECT * FROM t WHERE dayidx = \'2026-12-22\'"'
+        proc = self._run_full(self._payload(cmd), ["--format", "exit-code"])
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertEqual(proc.stdout.strip(), "")
+        self.assertIn("BLOCKED", proc.stderr)
+
+    def test_exit_code_format_silent_zero_on_pass(self):
+        cmd = 'sqlcmd -S s -Q "SELECT a FROM t WHERE dayidx = \'2026-12-22\'"'
+        proc = self._run_full(self._payload(cmd), ["--format", "exit-code"])
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(proc.stdout.strip(), "")
+        self.assertEqual(proc.stderr.strip(), "")
+
+    def test_exit_code_format_unparsed_execution_denies(self):
+        cmd = "sqlcmd -S s -i does_not_exist_12345.sql"
+        proc = self._run_full(self._payload(cmd), ["--format", "exit-code"])
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("无法静态提取", proc.stderr)
+
+    def test_generic_json_format_carries_decision_key(self):
+        cmd = 'sqlcmd -S s -Q "SELECT * FROM t WHERE dayidx = \'2026-12-22\'"'
+        rc, out = self._run(self._payload(cmd), extra_args=["--format", "generic-json"])
+        self.assertEqual(rc, 0)
+        data = json.loads(out)
+        self.assertEqual(data["decision"], "deny")
+        self.assertIn("BLOCKED", data["reason"])
+        self.assertNotIn("hookSpecificOutput", data)
+
+    def test_generic_formats_accept_plain_command_key(self):
+        # Non-Claude-Code harnesses need only {"command": ..., "cwd": ...}.
+        payload = {"command": 'sqlcmd -S s -Q "SELECT * FROM t WHERE dayidx = \'2026-12-22\'"',
+                   "cwd": str(self.tmp)}
+        proc = self._run_full(payload, ["--format", "exit-code"])
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+
+    def test_generic_format_non_execution_is_silent_zero(self):
+        proc = self._run_full({"command": "cat q.sql", "cwd": str(self.tmp)},
+                              ["--format", "generic-json"])
         self.assertEqual(proc.returncode, 0)
         self.assertEqual(proc.stdout.strip(), "")
 
@@ -584,6 +707,59 @@ class EnsureAgentsTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 2)
         self.assertTrue((proc.stdout + proc.stderr).startswith("ERROR"))
 
+    def test_stale_block_is_reported_and_ensure_upgrades_in_place(self):
+        path = self.ws / "AGENTS.md"
+        stale = ("# 项目规则\n\n"
+                 f"{ensure_agents_rule.RULE_BEGIN}\n"
+                 "## SQL 执行前审计（旧版）\n\n"
+                 "用 `WITH ... AS` 分步组织，避免重复扫描。\n"
+                 f"{ensure_agents_rule.RULE_END}\n\n"
+                 "## 其他规则\n\n保持原样。\n")
+        path.write_text(stale, encoding="utf-8")
+
+        chk = self._run()
+        self.assertEqual(chk.returncode, 1, chk.stdout)
+        self.assertTrue(chk.stdout.startswith("NEEDS_UPDATE"))
+
+        proc = self._run("--ensure")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertTrue(proc.stdout.startswith("UPDATED"))
+        text = path.read_text(encoding="utf-8")
+        self.assertEqual(text.count(ensure_agents_rule.RULE_BEGIN), 1)
+        self.assertIn(f"SQL-AUDIT-RULE:VERSION {ensure_agents_rule.RULE_VERSION}", text)
+        self.assertIn("其他规则", text)
+        self.assertTrue(text.startswith("# 项目规则"))
+        self.assertNotIn("旧版", text)
+        self.assertEqual(len(list(self.ws.glob("AGENTS.md.bak-*"))), 1)
+
+        again = self._run("--ensure")
+        self.assertEqual(again.returncode, 0)
+        self.assertTrue(again.stdout.startswith("PRESENT"))
+        self.assertEqual(len(list(self.ws.glob("AGENTS.md.bak-*"))), 1)
+
+    def test_half_written_block_is_refused(self):
+        path = self.ws / "AGENTS.md"
+        broken = f"# 规则\n\n{ensure_agents_rule.RULE_BEGIN}\n没有结束标记\n"
+        path.write_text(broken, encoding="utf-8")
+        proc = self._run("--ensure")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("缺 END 标记", proc.stderr)
+        self.assertEqual(path.read_text(encoding="utf-8"), broken)
+
+    def test_ensure_create_flag_writes_versioned_block(self):
+        proc = self._run("--ensure", "--create")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertTrue(proc.stdout.startswith("CREATED"))
+        text = (self.ws / "AGENTS.md").read_text(encoding="utf-8")
+        self.assertIn(f"SQL-AUDIT-RULE:VERSION {ensure_agents_rule.RULE_VERSION}", text)
+        self.assertIn("声明层", text)
+
+    def test_ensure_requires_explicit_create_for_missing_file(self):
+        proc = self._run("--ensure")
+        self.assertEqual(proc.returncode, 1)
+        self.assertTrue(proc.stdout.startswith("NO_FILE"))
+        self.assertFalse((self.ws / "AGENTS.md").exists())
+
 
 class CliTests(unittest.TestCase):
     def setUp(self):
@@ -616,6 +792,14 @@ class CliTests(unittest.TestCase):
                        "--intent", "execute")
         self.assertEqual(r2.returncode, 2)
         self.assertIn("BLOCKED", r2.stdout)
+
+    def test_cli_output_pass_never_says_safe_to_execute(self):
+        proc = self._run("--sql", "SELECT a FROM t WHERE dayidx = '2026-12-22'",
+                         "--intent", "output")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("OUTPUT_PASS", proc.stdout)
+        self.assertIn("执行安全：未认证", proc.stdout)
+        self.assertNotIn("是否执行：是", proc.stdout)
 
     def test_cli_json_output(self):
         proc = self._run("--sql", "SELECT a FROM t WHERE dayidx = '2026-12-22'",
@@ -650,6 +834,52 @@ class CliTests(unittest.TestCase):
     def test_cli_command_without_extractable_sql_errors(self):
         proc = self._run("--command", "python no_sql_here.py")
         self.assertEqual(proc.returncode, 3)
+
+    def test_cli_emit_header_warn_carries_rule_and_reaudit(self):
+        sql = ("WITH d1 AS (SELECT def2, dfmc FROM t WHERE dayidx = '2026-12-22'), "
+               "d2 AS (SELECT def2, dfmc FROM t WHERE dayidx = '2026-12-23') "
+               "SELECT d1.def2 FROM d1 JOIN d2 ON d2.def2 = d1.def2")
+        proc = self._run("--sql", sql, "--intent", "output", "--emit-header")
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("-- SQL-AUDIT: WARN [SAME-TABLE-MULTI-REF-OUTPUT]", proc.stdout)
+        self.assertIn("--intent execute", proc.stdout)
+        self.assertIn("改动 SQL 后需重新审计", proc.stdout)
+
+    def test_cli_emit_header_json_adds_array(self):
+        proc = self._run("--sql", "SELECT a FROM t WHERE dayidx = '2026-12-22'",
+                         "--intent", "output", "--json", "--emit-header")
+        data = json.loads(proc.stdout)
+        self.assertTrue(data["header"][0].startswith("-- SQL-AUDIT: OUTPUT_PASS"))
+        self.assertTrue(all(line.startswith("--") for line in data["header"]))
+
+    def test_cli_execute_pass_header_states_static_scope_only(self):
+        proc = self._run("--sql", "SELECT a FROM t WHERE dayidx = '2026-12-22'",
+                         "--intent", "execute", "--emit-header")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("-- SQL-AUDIT: PASS", proc.stdout)
+        self.assertIn("放行范围：仅静态红线", proc.stdout)
+
+    def test_cli_header_out_writes_copy_and_keeps_input(self):
+        p = self.tmp / "q.sql"
+        original = "SELECT * FROM t WHERE dayidx = '2026-12-22';\n"
+        p.write_text(original, encoding="utf-8")
+        out = self.tmp / "q.audited.sql"
+        proc = self._run("--file", str(p), "--intent", "output", "--header-out", str(out))
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertEqual(p.read_text(encoding="utf-8"), original)
+        body = out.read_text(encoding="utf-8")
+        self.assertTrue(body.startswith("-- SQL-AUDIT: WARN"), body[:200])
+        self.assertIn(original.strip(), body)
+        self.assertIn(str(p), body)  # re-audit command names the real source file
+
+    def test_cli_header_out_refuses_to_overwrite_input(self):
+        p = self.tmp / "q.sql"
+        original = "SELECT * FROM t WHERE dayidx = '2026-12-22';\n"
+        p.write_text(original, encoding="utf-8")
+        proc = self._run("--file", str(p), "--intent", "output", "--header-out", str(p))
+        self.assertEqual(proc.returncode, 3)
+        self.assertIn("不能指向被审计的输入文件", proc.stderr)
+        self.assertEqual(p.read_text(encoding="utf-8"), original)
 
 
 if __name__ == "__main__":

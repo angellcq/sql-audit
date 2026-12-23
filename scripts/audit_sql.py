@@ -57,12 +57,41 @@ class AuditResult:
             return "WARN"
         return "PASS"
 
+    @property
+    def verdict_label(self) -> str:
+        """Display label.
+
+        An output-path PASS is labelled OUTPUT_PASS: it means only that the
+        script obeys script-output rules, never that it is safe to execute.
+        """
+        if self.intent == "output" and self.verdict == "PASS":
+            return "OUTPUT_PASS"
+        return self.verdict
+
+    @property
+    def execution_approved(self) -> bool:
+        """True only when an execute-path audit found no findings.
+
+        Scope is static red lines only (no SELECT *, no repeated physical
+        table, no WHERE-less write, no DDL/DCL, no cartesian product).
+        Row counts, locks, account privileges and runtime cost are NOT covered.
+        """
+        return self.intent == "execute" and self.verdict == "PASS"
+
+    @property
+    def requires_execute_audit(self) -> bool:
+        return not self.execution_approved
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "verdict": self.verdict,
+            "verdict_label": self.verdict_label,
             "intent": self.intent,
             "intent_reason": self.intent_reason,
             "intent_signals": self.intent_signals,
+            "execution_approved": self.execution_approved,
+            "requires_execute_audit": self.requires_execute_audit,
+            "approval_scope": "static-redlines-only",
             "statement_types": self.statement_types,
             "findings": [f.to_dict() for f in self.findings],
             "notes": self.notes,
@@ -228,16 +257,6 @@ def classify_intent(text: str | None, default: str = "execute") -> tuple[str, st
     exec_score = 2 * len(exec_hits) + 2 * len(db_hits)
     if sql_files and re.search(r"(?i)\b(cat|echo|edit|vim|vi|nano|tee|写入|写文件|生成文件)\b", text):
         output_score += 1
-
-    signals = []
-    if output_hits:
-        signals.append("输出意图词:" + ",".join(output_hits[:4]))
-    if exec_hits:
-        signals.append("执行意图词:" + ",".join(exec_hits[:4]))
-    if db_hits:
-        signals.append("数据库执行标记:" + ",".join(db_hits[:4]))
-    if sql_files:
-        signals.append("SQL 文件:" + ",".join(sql_files[:3]))
 
     explicit_negative = bool(re.search(
         r"(不要执行|不执行|别执行|勿执行|do\s+not\s+(?:run|execute)|don'?t\s+(?:run|execute))", text, re.I))
@@ -797,30 +816,18 @@ def _audit_single_statement(
                 ["拆成按日/按批的单表单次查询，小批量取回本机后用代码关联比较",
                  "只做单日单表聚合后本机合并；不要改写为不同 CTE 继续在库内 JOIN"])
         else:
-            # output path: WITH-style per-scope wrapping is allowed
-            offending = False
-            # refs inside main region that duplicate physical tables (CTE names excluded from refs)
-            main_dup = {}
-            for ref in main_refs:
-                main_dup[ref["name"]] = main_dup.get(ref["name"], 0) + 1
-            if any(c >= 2 for c in main_dup.values()):
-                offending = True
-            for idx, refs in enumerate(scopes["ctes"]):
-                cnt: dict[str, int] = {}
-                for ref in refs:
-                    cnt[ref["name"]] = cnt.get(ref["name"], 0) + 1
-                if any(c >= 2 for c in cnt.values()):
-                    offending = True
-            if not ctes:
-                offending = True
-            if offending:
-                pos = next(r["start"] for r in all_refs if r["name"] in dup_names)
-                names = ", ".join(sorted(dup_names))
-                add("WARN", "SAME-TABLE-MULTI-REF-OUTPUT", pos,
-                    f"同一张原表被引用多次（{names}）且未用 WITH ... AS 分步封装",
-                    "数据库可能对原表反复扫描；直接自连接/多日别名易造成重复扫描和结果膨胀",
-                    ["用 WITH ... AS 将各日/各分支先过滤、聚合成独立结果集再 JOIN（每步只扫描一次）",
-                     "或改为单次扫描条件聚合，或按日分次查询在本机比较"])
+            # output path: a repeated physical table is a script-level WARN no
+            # matter how it is wrapped. WITH is a CTE, not a materialization
+            # guarantee: the target engine may inline it and scan the base table
+            # once per reference (self-join, multi-day CTEs, UNION branches).
+            pos = next(r["start"] for r in all_refs if r["name"] in dup_names)
+            names = ", ".join(sorted(dup_names))
+            add("WARN", "SAME-TABLE-MULTI-REF-OUTPUT", pos,
+                f"同一张原表在同一脚本中被引用多次（{names}）：自连接、多日 CTE、多日 UNION 分支均属此类",
+                "WITH 只是 CTE，不保证物化；目标库内联后可能对原表反复扫描并放大中间结果",
+                ["改为单次扫描 + 条件聚合（CASE WHEN 分列），库内只碰原表一次",
+                 "或按日/按批分次查询，取回本机后用代码关联比较",
+                 "脚本级 WARN 不代表可执行；执行前必须按 execute 路径重新审计"])
 
     if len(distinct_all) >= 2 and not ctes:
         join_m = re.search(r"\bJOIN\b", masked, re.I)
@@ -860,8 +867,8 @@ def _audit_single_statement(
             add("WARN", "MULTI-DAY-OUTPUT", pos,
                 f"输出脚本单条语句处理多日：{msg}",
                 "若数据库无法有效分区裁剪，可能重复扫描或产生较大中间结果",
-                ["用 WITH ... AS 按日拆分过滤/聚合后 JOIN，或改为单次扫描 CASE 条件聚合",
-                 "按日分次执行在本机比较同样可行"])
+                ["改为单次扫描 + CASE 条件聚合，库内只碰原表一次",
+                 "或按日分次查询、取回本机后比较（用 WITH 按日拆分再 JOIN 仍会命中同表多引用 WARN）"])
 
     # No filter scan (only for statements that read a physical table)
     if stmt_type == "SELECT" and all_refs:
@@ -1004,7 +1011,7 @@ def audit_sql(
 
 def render_text(result: AuditResult) -> str:
     lines: list[str] = []
-    lines.append(f"审计结论：{result.verdict}")
+    lines.append(f"审计结论：{result.verdict_label}")
     lines.append(f"意图：{result.intent}（{result.intent_reason}）")
     if result.intent_signals:
         lines.append("意图信号：" + "; ".join(result.intent_signals))
@@ -1026,7 +1033,14 @@ def render_text(result: AuditResult) -> str:
         lines.append("检查项：未命中任何红线")
     for n in result.notes:
         lines.append(f"提示：{n}")
-    if result.verdict == "BLOCKED":
+    if result.intent == "output":
+        if result.verdict == "BLOCKED":
+            lines.append("是否执行：否（脚本本身不合格，先改写法）")
+            lines.append("需要使用人员确认：是（先修改或明确豁免后再重新审计）")
+        else:
+            lines.append("执行安全：未认证（output 只审脚本写法，未做执行安全审计）")
+            lines.append("是否执行：未认证；执行前必须改走 --intent execute 重新审计")
+    elif result.verdict == "BLOCKED":
         lines.append("是否执行：否")
         lines.append("需要使用人员确认：是（先修改或明确豁免后再重新审计）")
     elif result.verdict == "WARN":
@@ -1034,7 +1048,43 @@ def render_text(result: AuditResult) -> str:
         lines.append("需要使用人员确认：是")
     else:
         lines.append("是否执行：是")
+        lines.append("放行范围：仅静态红线（数据量/锁/权限/运行时长未覆盖，仍须小批量分次执行）")
     return "\n".join(lines)
+
+
+def build_header(result: AuditResult, source: str | None = None, rules_max: int = 3) -> list[str]:
+    """Build the pre-execution banner to be pasted at the top of a delivered script.
+
+    The auditor never writes into the SQL it audits; this text is printed or
+    written to a separate copy, and the delivery workflow prepends it. Line
+    numbers are deliberately omitted (they shift as the script is edited) —
+    rule ids and the re-audit command are enough to reproduce the finding.
+    """
+    label = result.verdict_label
+    rules = []
+    for f in result.findings:
+        if f.rule not in rules:
+            rules.append(f.rule)
+    shown = ", ".join(rules[:rules_max]) if rules else "无命中"
+    if len(rules) > rules_max:
+        shown += f" +{len(rules) - rules_max}"
+    target = source if source else "<本文件>"
+    reaudit = f"python scripts/audit_sql.py --file {target} --intent execute"
+
+    lines = [f"-- SQL-AUDIT: {label} [{shown}] 意图={result.intent}"]
+    if result.execution_approved:
+        lines.append("-- 放行范围：仅静态红线（数据量/锁/权限/运行时长未覆盖，仍须小批量分次执行）")
+    elif result.verdict == "BLOCKED":
+        lines.append("-- 本脚本命中执行红线：不得执行；先改写法再重新审计")
+        lines.append(f"-- 重新审计：{reaudit}")
+    elif result.intent == "output":
+        lines.append("-- 执行安全：未认证（output 只审脚本写法）；WARN 与 OUTPUT_PASS 都不等于可执行")
+        lines.append(f"-- 执行前必须：{reaudit}")
+    else:
+        lines.append("-- 需使用人员确认命中项、原因、风险与优化方案后才可继续")
+        lines.append(f"-- 确认改写后重新审计：{reaudit}")
+    lines.append("-- 本声明由 sql-audit 生成，改动 SQL 后需重新审计")
+    return lines
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -1047,6 +1097,12 @@ def main(argv: Optional[list[str]] = None) -> int:
                         help="Audit intent; auto requires --context/--command, else defaults to execute")
     parser.add_argument("--context", help="User request or execution command text for intent auto-detection")
     parser.add_argument("--json", action="store_true", help="Output JSON result")
+    parser.add_argument("--emit-header", action="store_true",
+                        help="Also print the pre-execution banner to paste at the top of the script "
+                             "(with --json it is added as a 'header' array)")
+    parser.add_argument("--header-out", metavar="PATH",
+                        help="Write a copy of the script prefixed with the banner to PATH "
+                             "(the audited input file is never modified)")
     args = parser.parse_args(argv)
 
     if not (args.file or args.sql or args.command):
@@ -1057,6 +1113,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         sql_fragments = [read_sql_input(args.file, args.sql)]
     else:
         try:
+            # Works for both `python scripts/audit_sql.py` and `python -m ...`,
+            # where sys.path[0] is not the scripts/ directory.
+            _scripts_dir = str(Path(__file__).resolve().parent)
+            if _scripts_dir not in sys.path:
+                sys.path.insert(0, _scripts_dir)
             import sql_guard_hook  # local module in scripts/
             sql_fragments = sql_guard_hook.extract_sql_from_command(args.command, None)[0] or []
         except Exception as exc:  # pragma: no cover
@@ -1073,9 +1134,26 @@ def main(argv: Optional[list[str]] = None) -> int:
         intent = "execute"  # no context: conservative default
 
     result = audit_sql(sql, intent=intent, context=context)
+    header = build_header(result, args.file) if (args.emit_header or args.header_out) else []
+    if args.header_out:
+        out_path = Path(args.header_out)
+        if args.file and out_path.exists() and out_path.resolve() == Path(args.file).resolve():
+            print("ERROR --header-out 不能指向被审计的输入文件（审计器不修改原脚本）", file=sys.stderr)
+            return 3
+        body = "\n".join(header) + "\n\n" + sql
+        if not body.endswith("\n"):
+            body += "\n"
+        out_path.write_text(body, encoding="utf-8")
+        print(f"已写出带声明副本：{out_path}", file=sys.stderr)
     if args.json:
-        print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+        payload = result.to_dict()
+        if header:
+            payload["header"] = header
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
+        if args.emit_header:
+            print("\n".join(header))
+            print("-- " + "-" * 60)
         print(render_text(result))
     return {"PASS": 0, "WARN": 1, "BLOCKED": 2}[result.verdict]
 
