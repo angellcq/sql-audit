@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""Check or add the sql-audit rule block to a workspace AGENTS.md.
+
+Default mode is READ-ONLY (audit / dry-run):
+  python scripts/ensure_agents_rule.py --workspace <dir>
+  -> PRESENT / NEEDS_ADD / NO_FILE, exit 0/1/2
+
+Writes only with explicit flags:
+  --apply   append the rule block to an existing AGENTS.md (backup first)
+  --create  with --apply: allow creating AGENTS.md when it is missing
+
+Safety:
+  * refuses to touch a filesystem root directory
+  * refuses binary / UTF-16 files instead of corrupting them
+  * preserves the original file encoding (utf-8-sig / utf-8 / gb18030)
+  * writes via temp file + atomic replace, keeping <file>.bak-YYYYmmdd-HHMMSS
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import sys
+import tempfile
+from datetime import datetime
+from pathlib import Path
+from typing import Optional
+
+RULE_BEGIN = "<!-- SQL-AUDIT-RULE:BEGIN -->"
+RULE_END = "<!-- SQL-AUDIT-RULE:END -->"
+
+RULE_BODY = f"""{RULE_BEGIN}
+## SQL 执行前审计（sql-audit）
+
+任何可能访问数据库的操作，先判断意图并审计，未审计不得执行：
+
+- **只要结果**：先确认 SQL 会被执行；优先小批量分页、分批把数据取到本机，在本机用代码完成关联、聚合、多日对比等后续计算，
+  避免在库内全量执行高成本语句。执行前运行 `scripts/audit_sql.py --file <sql> --intent execute`。
+- **只输出 SQL 脚本、不由 AI 执行**：可直接交付，但用 `WITH ... AS` 分步组织，避免同一张表被反复扫描、无连接条件的 JOIN
+  与笛卡尔积。
+- **审计覆盖所有操作**：不限于 SELECT，还包括 INSERT / UPDATE / DELETE / MERGE、DDL、DCL、存储过程与脚本调用；
+  不得执行无边界写操作（无 WHERE 的 UPDATE/DELETE、TRUNCATE/DROP 等）。
+- **命中阻断项即停止**，不自行改写，交使用人判断；数据库类型不限定；连接凭据不得写入 SQL 或日志。
+- 规则由技能 `sql-audit` 维护，详见其 SKILL.md 与 `scripts/audit_sql.py`。
+{RULE_END}
+"""
+
+
+def detect_rule(text: str) -> bool:
+    if "SQL-AUDIT-RULE" in text:
+        return True
+    if all(p in text for p in ("SQL审计", "未审计不得执行", "触发任一红线即停止")):
+        return True
+    if "sql-audit" in text.lower() and "未审计" in text:
+        return True
+    return False
+
+
+def read_document(path: Path) -> tuple[str, str]:
+    """Return (text, encoding_label). Raises ValueError on unsupported/binary."""
+    data = path.read_bytes()
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        raise ValueError("文件为 UTF-16 编码，脚本不支持改写，请先转为 UTF-8 后重试")
+    if b"\x00" in data[:4096]:
+        raise ValueError("文件疑似二进制，拒绝处理")
+    if data.startswith(b"\xef\xbb\xbf"):
+        return data.decode("utf-8-sig"), "utf-8-sig"
+    try:
+        return data.decode("utf-8"), "utf-8"
+    except UnicodeDecodeError:
+        pass
+    try:
+        return data.decode("gb18030"), "gb18030"
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"无法按 utf-8 / gb18030 解码文件: {exc}") from exc
+
+
+def _newline_for(text: str) -> str:
+    if "\r\n" in text:
+        return "\r\n"
+    if "\n" in text:
+        return "\n"
+    return os.linesep
+
+
+def _normalize_block(nl: str) -> str:
+    return RULE_BODY.replace("\r\n", "\n").replace("\n", nl)
+
+
+def _encode(text: str, encoding: str) -> bytes:
+    if encoding == "utf-8-sig":
+        return text.encode("utf-8-sig")
+    if encoding == "utf-8":
+        return text.encode("utf-8")
+    if encoding == "gb18030":
+        return text.encode("gb18030")
+    raise ValueError(f"未知编码: {encoding}")
+
+
+def _backup_path(path: Path) -> Path:
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    cand = path.with_name(f"{path.name}.bak-{stamp}")
+    n = 2
+    while cand.exists():
+        cand = path.with_name(f"{path.name}.bak-{stamp}-{n}")
+        n += 1
+    return cand
+
+
+def _atomic_write(path: Path, data: bytes) -> None:
+    fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _guard_workspace(ws: Path) -> Optional[str]:
+    ws = ws.resolve()
+    if ws == Path(ws.anchor):
+        return f"拒绝在磁盘根目录操作: {ws}"
+    return None
+
+
+def check(workspace: Path) -> tuple[str, str]:
+    """Return (status, detail). status in PRESENT / NEEDS_ADD / NO_FILE."""
+    path = workspace / "AGENTS.md"
+    if not path.is_file():
+        return "NO_FILE", f"{path}（不存在；如需新建请加 --apply --create）"
+    text, encoding = read_document(path)
+    if detect_rule(text):
+        return "PRESENT", f"{path}（已含规则，编码 {encoding}）"
+    return "NEEDS_ADD", f"{path}（缺少审计规则块；如需追加请加 --apply，写前自动备份）"
+
+
+def apply_rule(workspace: Path, allow_create: bool) -> tuple[str, str]:
+    """Append/create rule block. Returns (status, detail)."""
+    path = workspace / "AGENTS.md"
+    if not path.exists():
+        if not allow_create:
+            return "NO_FILE", f"{path}（不存在；新建需要同时给出 --apply --create）"
+        if not workspace.is_dir():
+            raise ValueError(f"工作区目录不存在: {workspace}")
+        nl = os.linesep
+        block = _normalize_block(nl)
+        content = "# 工作区硬性约束" + nl + nl + block
+        data = _encode(content, "utf-8")
+        _atomic_write(path, data)
+        return "CREATED", f"{path}（新建，编码 utf-8）"
+
+    text, encoding = read_document(path)
+    if detect_rule(text):
+        return "PRESENT", f"{path}（已含规则，未改动，编码 {encoding}）"
+
+    nl = _newline_for(text)
+    block = _normalize_block(nl)
+    sep = ""
+    if text:
+        if not text.endswith(("\n", "\r")):
+            sep = nl + nl
+        elif not text.endswith(nl * 2):
+            sep = nl
+    new_text = text + sep + block
+    data = _encode(new_text, encoding)
+    bak = _backup_path(path)
+    bak.write_bytes(path.read_bytes())
+    _atomic_write(path, data)
+    return "UPDATED", f"{path}（已追加规则，编码 {encoding}，备份 {bak.name}）"
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Check / add the sql-audit rule block in <workspace>/AGENTS.md (default read-only)")
+    parser.add_argument("--workspace", default=".", help="Workspace directory (default: current dir)")
+    parser.add_argument("--apply", action="store_true", help="Append rule to existing AGENTS.md (backup first)")
+    parser.add_argument("--create", action="store_true", help="Allow creating AGENTS.md when missing (with --apply)")
+    parser.add_argument("--check", action="store_true", help="Explicit read-only check (default behavior)")
+    args = parser.parse_args(argv)
+
+    if args.check and (args.apply or args.create):
+        print("ERROR --check 不能与 --apply/--create 同时使用", file=sys.stderr)
+        return 2
+
+    workspace = Path(args.workspace).expanduser()
+    err = _guard_workspace(workspace)
+    if err:
+        print(f"ERROR {err}", file=sys.stderr)
+        return 2
+    if not workspace.is_dir():
+        print(f"ERROR 工作区目录不存在: {workspace}", file=sys.stderr)
+        return 2
+
+    try:
+        if args.apply:
+            status, detail = apply_rule(workspace, args.create)
+        else:
+            if args.create:
+                print("ERROR --create 需要配合 --apply 才会写入；仅检查请去掉这两个参数", file=sys.stderr)
+                return 2
+            status, detail = check(workspace)
+    except (OSError, ValueError) as exc:
+        print(f"ERROR {exc}", file=sys.stderr)
+        return 2
+
+    print(f"{status} {detail}")
+    if status == "PRESENT":
+        return 0
+    if status in ("NEEDS_ADD", "NO_FILE"):
+        return 1
+    return 0  # CREATED / UPDATED
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError) as exc:
+        print(f"ERROR {exc}", file=sys.stderr)
+        sys.exit(2)

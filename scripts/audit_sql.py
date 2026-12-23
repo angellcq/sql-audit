@@ -1,0 +1,1102 @@
+#!/usr/bin/env python3
+"""sql-audit: dialect-agnostic static audit for SQL before execution or output.
+
+Stdlib only. Exit codes: 0 PASS, 1 WARN, 2 BLOCKED, 3 usage/read error.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Iterable, Optional
+
+
+# ---------------------------------------------------------------------------
+# Data model
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Finding:
+    level: str          # BLOCKED / WARN
+    rule: str           # short rule id + label
+    line: int
+    snippet: str
+    reason: str
+    risk: str
+    suggestions: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "level": self.level,
+            "rule": self.rule,
+            "line": self.line,
+            "snippet": self.snippet,
+            "reason": self.reason,
+            "risk": self.risk,
+            "suggestions": self.suggestions,
+        }
+
+
+@dataclass
+class AuditResult:
+    intent: str
+    intent_reason: str
+    intent_signals: list[str]
+    statement_types: list[dict[str, Any]]
+    findings: list[Finding]
+    notes: list[str]
+
+    @property
+    def verdict(self) -> str:
+        if any(f.level == "BLOCKED" for f in self.findings):
+            return "BLOCKED"
+        if any(f.level == "WARN" for f in self.findings):
+            return "WARN"
+        return "PASS"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "verdict": self.verdict,
+            "intent": self.intent,
+            "intent_reason": self.intent_reason,
+            "intent_signals": self.intent_signals,
+            "statement_types": self.statement_types,
+            "findings": [f.to_dict() for f in self.findings],
+            "notes": self.notes,
+        }
+
+
+# ---------------------------------------------------------------------------
+# SQL masking / splitting
+# ---------------------------------------------------------------------------
+
+def mask_sql(sql: str) -> str:
+    """Replace comments and single-quoted strings with spaces, preserving
+    length and newlines so offsets/line numbers stay aligned with the source."""
+    out = list(sql)
+    n = len(sql)
+    i = 0
+    while i < n:
+        c = sql[i]
+        if c == "'":
+            j = i + 1
+            while j < n:
+                if sql[j] == "'":
+                    if j + 1 < n and sql[j + 1] == "'":
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                j += 1
+            j = min(j, n)
+            for k in range(i, j):
+                if out[k] not in "\r\n":
+                    out[k] = " "
+            i = j
+        elif c == "-" and i + 1 < n and sql[i + 1] == "-":
+            j = sql.find("\n", i)
+            if j == -1:
+                j = n
+            for k in range(i, j):
+                if out[k] not in "\r\n":
+                    out[k] = " "
+            i = j
+        elif c == "/" and i + 1 < n and sql[i + 1] == "*":
+            j = sql.find("*/", i + 2)
+            j = n if j == -1 else j + 2
+            for k in range(i, j):
+                if out[k] not in "\r\n":
+                    out[k] = " "
+            i = j
+        elif c == "$" and re.match(r"\$[A-Za-z_]*\$", sql[i:]):
+            m = re.match(r"\$[A-Za-z_]*\$", sql[i:])
+            tag = m.group(0)
+            j = sql.find(tag, i + len(tag))
+            j = n if j == -1 else j + len(tag)
+            for k in range(i, j):
+                if out[k] not in "\r\n":
+                    out[k] = " "
+            i = j
+        else:
+            i += 1
+    return "".join(out)
+
+
+def compute_depths(masked: str) -> list[int]:
+    """Depth before each character."""
+    depths: list[int] = []
+    level = 0
+    for ch in masked:
+        if ch == "(":
+            depths.append(level)
+            level += 1
+        elif ch == ")":
+            level = max(0, level - 1)
+            depths.append(level)
+        else:
+            depths.append(level)
+    return depths
+
+
+def split_statements(masked: str) -> list[tuple[int, int]]:
+    """Split on semicolons at paren depth 0. Returns (start, end) spans."""
+    spans: list[tuple[int, int]] = []
+    level = 0
+    start = 0
+    for i, ch in enumerate(masked):
+        if ch == "(":
+            level += 1
+        elif ch == ")":
+            level = max(0, level - 1)
+        elif ch == ";" and level == 0:
+            spans.append((start, i))
+            start = i + 1
+    if start < len(masked):
+        spans.append((start, len(masked)))
+    # drop whitespace-only spans
+    result: list[tuple[int, int]] = []
+    for a, b in spans:
+        seg = masked[a:b]
+        if seg.strip():
+            lead = len(seg) - len(seg.lstrip())
+            trail = len(seg) - len(seg.rstrip())
+            result.append((a + lead, b - trail))
+    return result
+
+
+def line_at(sql: str, offset: int) -> int:
+    return sql.count("\n", 0, max(0, offset)) + 1
+
+
+def snippet_at(sql: str, offset: int, limit: int = 140) -> str:
+    line_start = sql.rfind("\n", 0, offset) + 1
+    line_end = sql.find("\n", offset)
+    if line_end == -1:
+        line_end = len(sql)
+    text = sql[line_start:line_end].strip()
+    if not text:
+        text = sql.strip().splitlines()[0] if sql.strip() else ""
+    return text[:limit] + ("…" if len(text) > limit else "")
+
+
+# ---------------------------------------------------------------------------
+# Intent classification
+# ---------------------------------------------------------------------------
+
+_DATE_LITERAL = re.compile(
+    r"'(?:19|20)\d{2}(?:[-/]?\d{2}[-/]?\d{2}|\d{4})'|\b(?:19|20)\d{6}\b|\b(?:19|20)\d{2}-\d{2}-\d{2}\b"
+)
+
+_DB_EXEC_RE = re.compile(
+    r"(?i)\b("
+    r"dmpython|dmPython|pyodbc|psycopg2?|pymysql|mysql\.connector|mariadb|"
+    r"cx_Oracle|oracledb|sqlite3|duckdb|sqlalchemy|jaydebeapi|"
+    r"jdbc|drivermanager|getconnection|sqlconnection|dmconnection|"
+    r"cursor\s*\(|\.execute\s*\(|\.executemany\s*\(|executenonquery|executereader|"
+    r"sqlcmd|psql|mysql|mariadb|sqlite3|duckdb|sqlplus|disql|dmsql|isql|bsql|osql|gsql|"
+    r"db2|clickhouse-client|obclient|cqlsh|bteq"
+    r")\b"
+)
+
+_SQL_FILE_RE = re.compile(r"(?i)[\w./\\-]+\.sql\b")
+
+_EXEC_VERBS = re.compile(
+    r"(执行|运行|实跑|跑一下|跑一下看|跑数|跑这个|跑该|跑脚本|跑\s*sql|跑SQL|"
+    r"查一下|查询|取数|拉取|导出结果|导出数据|导出|对账|比对|验证数据|验证结果|"
+    r"\brun\b|\bexecute\b|\bquery\b|\bexport\b)", re.I
+)
+_OUTPUT_VERBS = re.compile(
+    r"(不要执行|不执行|别执行|勿执行|仅输出|只输出|仅生成|只生成|只写|仅写|"
+    r"(输出|生成|写|编写|发|给我).{0,12}(sql|SQL|脚本)|"
+    r"script\s+only|only\s+output|do\s+not\s+(?:run|execute)|don'?t\s+(?:run|execute))", re.I
+)
+
+
+def classify_intent(text: str | None, default: str = "execute") -> tuple[str, str, list[str]]:
+    """Return (intent, reason, signals) for a free-form request/command text."""
+    if not text or not text.strip():
+        return default, "无上下文信息，按执行路径保守处理", []
+    output_hits = sorted({m.group(0) for m in _OUTPUT_VERBS.finditer(text)})
+    exec_hits = sorted({m.group(0) for m in _EXEC_VERBS.finditer(text)})
+    db_hits = sorted({m.group(0) for m in _DB_EXEC_RE.finditer(text)})
+    sql_files = sorted({m.group(0) for m in _SQL_FILE_RE.finditer(text)})
+
+    output_score = 3 * len(output_hits)
+    exec_score = 2 * len(exec_hits) + 2 * len(db_hits)
+    if sql_files and re.search(r"(?i)\b(cat|echo|edit|vim|vi|nano|tee|写入|写文件|生成文件)\b", text):
+        output_score += 1
+
+    signals = []
+    if output_hits:
+        signals.append("输出意图词:" + ",".join(output_hits[:4]))
+    if exec_hits:
+        signals.append("执行意图词:" + ",".join(exec_hits[:4]))
+    if db_hits:
+        signals.append("数据库执行标记:" + ",".join(db_hits[:4]))
+    if sql_files:
+        signals.append("SQL 文件:" + ",".join(sql_files[:3]))
+
+    explicit_negative = bool(re.search(
+        r"(不要执行|不执行|别执行|勿执行|do\s+not\s+(?:run|execute)|don'?t\s+(?:run|execute))", text, re.I))
+    output_only = bool(re.search(r"(仅输出|只输出|仅生成|只生成|只要脚本|script\s+only|only\s+output)", text, re.I))
+
+    signals = []
+    if output_hits:
+        signals.append("输出意图词:" + ",".join(output_hits[:4]))
+    if exec_hits:
+        signals.append("执行意图词:" + ",".join(exec_hits[:4]))
+    if db_hits:
+        signals.append("数据库执行标记:" + ",".join(db_hits[:4]))
+    if sql_files:
+        signals.append("SQL 文件:" + ",".join(sql_files[:3]))
+
+    if explicit_negative or output_only:
+        detail = "; ".join(signals) if signals else "显式声明不执行/只输出"
+        return "output", "显式只输出/不执行声明（" + detail + "）", signals
+    if exec_score > 0:
+        return "execute", "命中执行/取数意图（" + "; ".join(signals) + "）", signals
+    if output_score > 0:
+        return "output", "命中只输出脚本意图（" + "; ".join(signals) + "）", signals
+    return default, "无明确执行/输出信号，默认按执行路径保守处理", signals
+
+
+# ---------------------------------------------------------------------------
+# SQL structure helpers
+# ---------------------------------------------------------------------------
+
+def _skip_ws(text: str, i: int) -> int:
+    n = len(text)
+    while i < n and text[i] in " \t\r\n":
+        i += 1
+    return i
+
+
+def _find_matching_paren(text: str, open_pos: int) -> int:
+    """open_pos points at '('. Return index of matching ')' or -1."""
+    level = 0
+    for i in range(open_pos, len(text)):
+        if text[i] == "(":
+            level += 1
+        elif text[i] == ")":
+            level -= 1
+            if level == 0:
+                return i
+    return -1
+
+
+_IDENT = r'(?:"[^"]+"|`[^`]+`|\[[^\]]+\]|[A-Za-z_][\w$#]*)'
+_FULL_IDENT = rf"{_IDENT}(?:\s*\.\s*{_IDENT})*"
+
+
+def _unquote_ident(name: str) -> str:
+    parts = re.findall(_IDENT, name)
+    cleaned = []
+    for p in parts:
+        v = p.strip()
+        if (v.startswith('"') and v.endswith('"')) or (v.startswith("`") and v.endswith("`")):
+            v = v[1:-1]
+        elif v.startswith("[") and v.endswith("]"):
+            v = v[1:-1]
+        cleaned.append(v.lower())
+    return cleaned[-1] if cleaned else ""
+
+
+def parse_ctes(masked: str) -> tuple[list[str], list[dict[str, Any]], int]:
+    """Parse leading WITH [RECURSIVE] clause.
+
+    Returns (cte_names, ctes, main_start) where each cte has
+    {name, start, end} (body span inside the parentheses). If the statement
+    does not start with WITH, cte_names=[], ctes=[], main_start=0.
+    """
+    ctes: list[dict[str, Any]] = []
+    names: list[str] = []
+    i = _skip_ws(masked, 0)
+    if not re.match(r"WITH\b", masked[i:], re.I):
+        return names, ctes, 0
+    i += 4
+    j = _skip_ws(masked, i)
+    if re.match(r"RECURSIVE\b", masked[j:], re.I):
+        i = j + 9
+    else:
+        i = j
+    while True:
+        i = _skip_ws(masked, i)
+        m = re.match(_IDENT, masked[i:])
+        if not m:
+            break
+        name = _unquote_ident(m.group(0))
+        i += m.end()
+        i = _skip_ws(masked, i)
+        # optional column list
+        if i < len(masked) and masked[i] == "(":
+            close = _find_matching_paren(masked, i)
+            if close == -1:
+                break
+            i = _skip_ws(masked, close + 1)
+        # optional AS / NOT / MATERIALIZED / /*+ */ already masked out
+        while True:
+            i2 = _skip_ws(masked, i)
+            wm = re.match(r"(AS|NOT|MATERIALIZED|SEARCH|CYCLE)\b", masked[i2:], re.I)
+            if wm:
+                i = i2 + wm.end()
+            else:
+                break
+        i = _skip_ws(masked, i)
+        if i >= len(masked) or masked[i] != "(":
+            break
+        close = _find_matching_paren(masked, i)
+        if close == -1:
+            break
+        names.append(name)
+        ctes.append({"name": name, "start": i + 1, "end": close})
+        i = close + 1
+        i = _skip_ws(masked, i)
+        if i < len(masked) and masked[i] == ",":
+            i += 1
+            continue
+        break
+    return names, ctes, i
+
+
+def _is_subquery_paren(masked: str, open_pos: int) -> bool:
+    j = _skip_ws(masked, open_pos + 1)
+    while j < len(masked) and masked[j] == "(":
+        j = _skip_ws(masked, j + 1)
+    return bool(re.match(r"(SELECT|WITH|VALUES)\b", masked[j:j + 12], re.I))
+
+
+def _enclosing_paren(masked: str, pos: int) -> int:
+    level = 0
+    for i in range(pos - 1, -1, -1):
+        ch = masked[i]
+        if ch == ")":
+            level += 1
+        elif ch == "(":
+            if level == 0:
+                return i
+            level -= 1
+    return -1
+
+
+_PSEUDO_TABLES = {"dual", "sysibm.sysdummy1"}
+_TABLE_KEYWORDS = re.compile(r"\b(FROM|JOIN)\b", re.I)
+
+
+def extract_table_refs(masked: str, cte_names: Iterable[str]) -> list[dict[str, Any]]:
+    """Extract physical table references from FROM/JOIN clauses."""
+    cte_set = {c.lower() for c in cte_names}
+    refs: list[dict[str, Any]] = []
+    for m in _TABLE_KEYWORDS.finditer(masked):
+        kw = m.group(1).upper()
+        open_paren = _enclosing_paren(masked, m.start())
+        if open_paren != -1 and not _is_subquery_paren(masked, open_paren):
+            # FROM inside EXTRACT(... FROM x) / TRIM(... FROM x) etc.
+            continue
+        i = _skip_ws(masked, m.end())
+        if i >= len(masked) or masked[i] == "(":
+            continue
+        tm = re.match(_FULL_IDENT, masked[i:])
+        if not tm:
+            continue
+        raw = tm.group(0).strip()
+        name = _unquote_ident(raw)
+        if not name or name in _PSEUDO_TABLES:
+            continue
+        if name in {"select", "values", "table", "lateral", "only", "unnest", "json_table", "generate_series"}:
+            continue
+        if name in cte_set:
+            continue
+        refs.append({"name": name, "raw": raw, "start": m.start(), "end": m.end() + tm.end(), "keyword": kw})
+    return refs
+
+
+def _top_keyword_at(masked: str, depths: list[int], word: str) -> list[int]:
+    positions = []
+    for m in re.finditer(rf"\b{re.escape(word)}\b", masked, re.I):
+        if depths[m.start()] == 0:
+            positions.append(m.start())
+    return positions
+
+
+def _first_main_keyword(masked: str, start: int) -> tuple[str, int]:
+    """Find first top-level statement keyword from start."""
+    depths = compute_depths(masked)
+    kw_re = re.compile(
+        r"\b(SELECT|INSERT|UPDATE|DELETE|MERGE|REPLACE|CREATE|ALTER|DROP|TRUNCATE|RENAME|"
+        r"GRANT|REVOKE|CALL|EXEC|EXECUTE|DO|WITH|VALUES|EXPLAIN|BEGIN|START|COMMIT|ROLLBACK|"
+        r"SAVEPOINT|RELEASE|SET|USE|LOCK|UNLOCK|PRAGMA|ANALYZE|VACUUM|COMMENT|FETCH|DECLARE|OPEN|CLOSE|"
+        r"REFRESH|ATTACH|DETACH|COPY|LOAD|IMPORT|EXPORT)\b",
+        re.I,
+    )
+    for m in kw_re.finditer(masked, start):
+        if depths[m.start()] == 0:
+            return m.group(1).upper(), m.start()
+    # fallback: first word
+    bm = re.match(r"\s*([A-Za-z_]+)", masked[start:])
+    return (bm.group(1).upper() if bm else "UNKNOWN"), start
+
+
+def has_top_level_kw(masked: str, word: str) -> bool:
+    depths = compute_depths(masked)
+    for m in re.finditer(rf"\b{re.escape(word)}\b", masked, re.I):
+        if depths[m.start()] == 0:
+            return True
+    return False
+
+
+def top_level_where(masked: str) -> bool:
+    return has_top_level_kw(masked, "WHERE")
+
+
+# ---------------------------------------------------------------------------
+# Specific detectors
+# ---------------------------------------------------------------------------
+
+def find_select_stars(masked: str) -> list[int]:
+    """Return offsets of SELECT * / alias.* / comma * occurrences.
+    COUNT(*) and other func(*) are excluded."""
+    work = re.sub(
+        r"\b[A-Za-z_][\w$#]*\s*\(\s*(?:DISTINCT\s+|ALL\s+|UNIQUE\s+)?\*\s*\)",
+        lambda mm: " " * len(mm.group(0)),
+        masked,
+    )
+    positions: set[int] = set()
+    for pat in (
+        r"\bSELECT\s+(?:DISTINCT\s+|ALL\s+|UNIQUE\s+)?\*\s*(?=FROM\b|,|\)|;|$)",
+        r"[,]\s*\*\s*(?=FROM\b|,|\)|;|$)",
+        r"\b[A-Za-z_][\w$#]*\s*\.\s*\*",
+    ):
+        for m in re.finditer(pat, work, re.I):
+            star = work.find("*", m.start(), m.end())
+            positions.add(star if star != -1 else m.start())
+    return sorted(positions)
+
+
+def find_cartesian_joins(masked: str) -> list[tuple[int, str, bool]]:
+    """Detect CROSS JOIN, JOIN without ON/USING, comma FROM without conditions.
+
+    Returns (pos, message, blocking). Blocking=True means a true cartesian
+    product (blocked in both execute and output intent); blocking=False means
+    an old-style comma join that does carry a join predicate (WARN only).
+    Natural joins are handled separately as WARN (implicit join condition).
+    """
+    issues: list[tuple[int, str, bool]] = []
+    depths = compute_depths(masked)
+
+    # explicit CROSS JOIN
+    for m in re.finditer(r"\bCROSS\s+JOIN\b", masked, re.I):
+        issues.append((m.start(), "CROSS JOIN 显式笛卡尔积", True))
+
+    # every JOIN must have ON/USING in its clause
+    join_re = re.compile(r"\bJOIN\b", re.I)
+    clause_terms = re.compile(
+        r"\b(JOIN|WHERE|GROUP\s+BY|ORDER\s+BY|HAVING|LIMIT|OFFSET|FETCH|UNION|INTERSECT|EXCEPT|"
+        r"WINDOW|FOR\s+UPDATE|RETURNING|ON|USING|WHEN|THEN|ELSE|END)\b",
+        re.I,
+    )
+    for m in join_re.finditer(masked):
+        # skip CROSS JOIN (already reported)
+        before = masked[max(0, m.start() - 30):m.start()]
+        if re.search(r"\bCROSS\s*$", before, re.I):
+            continue
+        if re.search(r"\bNATURAL\s+(?:(?:LEFT|RIGHT|FULL|INNER|OUTER)\s+)*$", before, re.I):
+            continue  # NATURAL JOIN handled as WARN elsewhere
+        depth = depths[m.start()]
+        i = m.end()
+        n = len(masked)
+        while i < n:
+            tm = clause_terms.search(masked, i)
+            if not tm:
+                issues.append((m.start(), "JOIN 缺少 ON/USING 连接条件", True))
+                break
+            if depths[tm.start()] == depth:
+                kw = re.sub(r"\s+", " ", tm.group(1).upper())
+                if kw in {"ON", "USING"}:
+                    break
+                if kw in {"JOIN", "WHERE", "GROUP BY", "ORDER BY", "HAVING", "LIMIT",
+                          "OFFSET", "FETCH", "UNION", "INTERSECT", "EXCEPT", "WINDOW", "FOR UPDATE",
+                          "RETURNING", "WHEN", "THEN", "ELSE", "END"}:
+                    # clause ended without ON/USING
+                    issues.append((m.start(), "JOIN 缺少 ON/USING 连接条件", True))
+                    break
+            i = tm.end() if tm.end() > i else i + 1
+        else:
+            issues.append((m.start(), "JOIN 缺少 ON/USING 连接条件", True))
+
+    # old-style comma FROM at top level
+    depth_zero_from = None
+    for m in re.finditer(r"\bFROM\b", masked, re.I):
+        if depths[m.start()] == 0:
+            depth_zero_from = m
+            break
+    if depth_zero_from is not None:
+        clause_end = len(masked)
+        end_re = re.compile(
+            r"\b(WHERE|GROUP\s+BY|ORDER\s+BY|HAVING|LIMIT|OFFSET|FETCH|UNION|INTERSECT|EXCEPT|"
+            r"WINDOW|FOR\s+UPDATE|RETURNING)\b", re.I
+        )
+        for em in end_re.finditer(masked, depth_zero_from.end()):
+            if depths[em.start()] == 0:
+                clause_end = em.start()
+                break
+        clause = masked[depth_zero_from.end():clause_end]
+        level = 0
+        has_top_comma = False
+        for idx, ch in enumerate(clause):
+            if ch == "(":
+                level += 1
+            elif ch == ")":
+                level = max(0, level - 1)
+            elif ch == "," and level == 0:
+                has_top_comma = True
+                break
+        if has_top_comma:
+            # ON/USING may only count inside this FROM clause, not anywhere else in the statement.
+            clause_txt = masked[depth_zero_from.end():clause_end]
+            has_condition = bool(re.search(r"\b(?:ON|USING)\b", clause_txt, re.I))
+            if not has_condition and clause_end < len(masked):
+                tail = masked[clause_end:]
+                if re.match(r"\s*WHERE\b", tail, re.I):
+                    # Only an explicit column-to-column predicate counts as a join condition;
+                    # a plain date filter like WHERE a.dayidx='...' does NOT join the tables.
+                    where_part = re.sub(r"^\s*WHERE\b", "", tail, count=1, flags=re.I)
+                    where_part = where_part.split(";", 1)[0]
+                    has_condition = bool(re.search(
+                        r"\b\w+\.\w+\s*(?:=|<>|!=|<=|>=|<|>)\s*\w+\.\w+\b", where_part))
+            if has_condition:
+                issues.append((depth_zero_from.start(),
+                               "旧式逗号连接 FROM a, b（有连接条件但建议改显式 JOIN）", False))
+            else:
+                issues.append((depth_zero_from.start(),
+                               "逗号连接 FROM a, b 且无连接条件（笛卡尔积）", True))
+
+    # dedupe by (pos, msg, blocking)
+    seen = set()
+    unique: list[tuple[int, str, bool]] = []
+    for pos, msg, blocking in issues:
+        key = (pos, msg, blocking)
+        if key not in seen:
+            seen.add(key)
+            unique.append((pos, msg, blocking))
+    return sorted(unique)
+
+
+_MULTI_DAY_IN = re.compile(r"(?i)\b\w*(?:dayidx|date|rq|dt)\w*\s+IN\s*\(")
+
+
+def find_multiday_patterns(orig_stmt: str, masked_stmt: str) -> list[tuple[int, str]]:
+    out: list[tuple[int, str]] = []
+    for m in _MULTI_DAY_IN.finditer(masked_stmt):
+        open_pos = m.end() - 1
+        close = _find_matching_paren(masked_stmt, open_pos)
+        if close == -1:
+            continue
+        seg = orig_stmt[open_pos:close + 1]
+        dates = {d.strip("'") for d in re.findall(_DATE_LITERAL, seg)}
+        if len(dates) >= 2:
+            out.append((m.start(), f"多日 IN 列表（{len(dates)} 个日期）"))
+    # OR chains on a date-like column with >=2 distinct date literals
+    or_hits: dict[str, list[str]] = {}
+    for m in re.finditer(
+        r"(?i)\b\w*(?:dayidx|date|rq|dt)\w*\s*(?:=|>=|<=|>|<)\s*((?:19|20)\d{2}(?:[-/]?\d{2}[-/]?\d{2}|\d{4})|'(?:19|20)\d{2}(?:[-/]?\d{2}[-/]?\d{2}|\d{4})')",
+        orig_stmt,
+    ):
+        col = re.match(r"[\w]+", m.group(0)).group(0).lower()
+        val = m.group(1).strip("'")
+        or_hits.setdefault(col, []).append(val)
+    if re.search(r"\bOR\b", masked_stmt, re.I):
+        for col, vals in or_hits.items():
+            if len(set(vals)) >= 2:
+                out.append((0, f"多日 OR 条件（{col} 命中 {len(set(vals))} 个日期）"))
+                break
+    return out
+
+
+def split_ref_scopes(masked: str, ctes: list[dict[str, Any]]) -> dict[str, Any]:
+    """Return refs in main region and per-CTE body."""
+    names = [c["name"] for c in ctes]
+    all_refs = extract_table_refs(masked, names)
+    main_refs = []
+    cte_refs: list[list[dict[str, Any]]] = [[] for _ in ctes]
+    for ref in all_refs:
+        placed = False
+        for idx, cte in enumerate(ctes):
+            if cte["start"] <= ref["start"] < cte["end"]:
+                cte_refs[idx].append(ref)
+                placed = True
+                break
+        if not placed:
+            main_refs.append(ref)
+    return {"all": all_refs, "main": main_refs, "ctes": cte_refs, "names": names}
+
+
+# ---------------------------------------------------------------------------
+# Main audit engine
+# ---------------------------------------------------------------------------
+
+WRITE_TYPES = {"INSERT", "UPDATE", "DELETE", "MERGE", "REPLACE"}
+DDL_TYPES = {
+    "CREATE", "ALTER", "DROP", "TRUNCATE", "RENAME", "REFRESH", "COMMENT",
+    "ANALYZE", "VACUUM", "ATTACH", "DETACH", "COPY", "LOAD", "IMPORT", "EXPORT",
+}
+DCL_TYPES = {"GRANT", "REVOKE"}
+ROUTINE_TYPES = {"CALL", "EXEC", "EXECUTE", "DO", "DECLARE", "OPEN", "FETCH", "CLOSE", "PERFORM"}
+CONTROL_TYPES = {"BEGIN", "START", "COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE", "SET", "USE", "LOCK", "UNLOCK"}
+
+
+def _audit_single_statement(
+    stmt_orig: str,
+    stmt_masked: str,
+    abs_offset: int,
+    whole_sql: str,
+    intent: str,
+) -> tuple[str, list[Finding], list[str]]:
+    findings: list[Finding] = []
+    notes: list[str] = []
+    masked = stmt_masked
+    depths = compute_depths(masked)
+
+    def add(level: str, rule: str, pos: int, reason: str, risk: str, suggestions: list[str]) -> None:
+        findings.append(Finding(
+            level=level,
+            rule=rule,
+            line=line_at(whole_sql, abs_offset + max(0, min(pos, len(stmt_orig) - 1))),
+            snippet=snippet_at(whole_sql, abs_offset + max(0, min(pos, len(stmt_orig) - 1))),
+            reason=reason,
+            risk=risk,
+            suggestions=suggestions,
+        ))
+
+    cte_names, ctes, main_start = parse_ctes(masked)
+    first_kw, _ = _first_main_keyword(masked, main_start if cte_names else 0)
+    stmt_type = first_kw
+
+    # EXPLAIN wrapper: audit the wrapped statement type
+    if stmt_type == "EXPLAIN":
+        m = re.search(r"\bEXPLAIN\b", masked, re.I)
+        rest = masked[m.end():] if m else masked
+        rm = re.match(r"\s*(?:ANALYZE\b|ANALYSE\b|VERBOSE\b|PLAN\b|FOR\b|QUERY\b|EXTENDED\b|\([^)]*\))*\s*", rest, re.I)
+        inner_kw, _ = _first_main_keyword(rest, rm.end() if rm else 0)
+        stmt_type = inner_kw if inner_kw != "UNKNOWN" else "SELECT"
+        notes.append("EXPLAIN 语句按只读审计内部语句")
+        if stmt_type in CONTROL_TYPES:
+            return "EXPLAIN", [], notes
+
+    is_execute = intent == "execute"
+
+    # --- control statements -------------------------------------------------
+    if stmt_type in CONTROL_TYPES and stmt_type != "SET":
+        return stmt_type, findings, notes
+    if stmt_type == "SET":
+        # MySQL/SQL Server variable assignment is harmless; treat as control
+        return stmt_type, findings, notes
+
+    # --- unknown ------------------------------------------------------------
+    if stmt_type == "UNKNOWN":
+        add("WARN", "UNKNOWN-STATEMENT", 0,
+            "无法识别该语句或脚本块类型（可能是过程块、动态 SQL 或方言扩展）",
+            "未知语句可能包含写操作或全表扫描，无法静态确认",
+            ["人工确认语句用途与影响范围后再执行/输出",
+             "过程块、动态 SQL 需提供实际展开内容或内部步骤后再审计"])
+        return stmt_type, findings, notes
+
+    # --- DDL / DCL / routine ------------------------------------------------
+    if stmt_type in DDL_TYPES:
+        if is_execute:
+            add("BLOCKED", "EXEC-DDL", 0,
+                f"执行路径禁止直接运行 {stmt_type} 等 DDL/管理语句（会修改数据库对象或数据状态）",
+                "对象结构/数据被修改，可能不可回滚或影响其他使用者",
+                ["交由使用人员确认并自行执行", "先备份/记录对象定义与回滚 SQL，在事务允许的数据库内执行"])
+        else:
+            add("WARN", "OUTPUT-DDL", 0,
+                f"输出脚本包含 {stmt_type} 等 DDL/管理语句",
+                "执行脚本者若未备份或未在事务内执行，可能造成对象/数据不可逆变更",
+                ["在脚本头部注明备份、影响范围与回滚 SQL",
+                 "建议拆成独立脚本并显式提示高风险"])
+        return stmt_type, findings, notes
+
+    if stmt_type in DCL_TYPES:
+        if is_execute:
+            add("BLOCKED", "EXEC-DCL", 0,
+                f"执行路径禁止直接运行 {stmt_type} 权限语句",
+                "权限变更影响面大且通常不可回滚",
+                ["交由 DBA/使用人员确认并单独执行"])
+        else:
+            add("WARN", "OUTPUT-DCL", 0,
+                f"输出脚本包含 {stmt_type} 权限语句",
+                "权限变更影响面大，执行者需确认授权对象与回收方案",
+                ["注明授权/回收对象、原因与撤销语句"])
+        return stmt_type, findings, notes
+
+    if stmt_type in ROUTINE_TYPES:
+        add("WARN", "ROUTINE-CALL", 0,
+            f"语句 {stmt_type} 调用存储过程/动态/过程化块，内部逻辑对静态审计不可见",
+            "过程内部可能包含全表更新、长事务、DDL 或大量写操作，风险无法由文本判断",
+            ["提供过程定义/内部 SQL 并单独审计",
+             "确认调用账号权限为只读或测试库，并先评估影响行数与耗时"])
+        return stmt_type, findings, notes
+
+    # Cross-cutting checks (apply to reads and writes) ------------------------
+    cartesian = find_cartesian_joins(masked)
+    for pos, msg, blocking in cartesian:
+        if blocking:
+            add("BLOCKED", "CARTESIAN", pos,
+                f"检测到笛卡尔积/缺少连接条件：{msg}",
+                "结果集按行数相乘爆炸，执行时间与返回数据量不可控",
+                ["为每个 JOIN 补全 ON/USING 等值连接条件",
+                 "去掉 CROSS JOIN；逗号 FROM 改写为显式 JOIN ... ON",
+                 "若确需笛卡尔积，先确认两张表都为极小表并明确限制输出行数"])
+        else:
+            add("WARN", "OLD-STYLE-COMMA-JOIN", pos,
+                f"旧式逗号连接带条件：{msg}",
+                "WHERE 中的连接条件容易被后续过滤条件掩盖，漏改时退化为笛卡尔积",
+                ["改写为显式 FROM a JOIN b ON ...", "执行前核对连接键是否唯一、是否命中索引"])
+
+    # Natural join: implicit keys; not blocked but needs explicit ON
+    for nm in re.finditer(r"\bNATURAL\s+(?:(?:LEFT|RIGHT|FULL|INNER|OUTER)\s+)*JOIN\b", masked, re.I):
+        add("WARN", "NATURAL-JOIN", nm.start(),
+            "NATURAL JOIN 使用隐式同名列连接，连接键不可见",
+            "隐式连接键可能随表结构变化，导致结果错误或非预期大结果集",
+            ["改写为显式 JOIN ... ON 等值条件，并核对参与连接的列"])
+
+    # SELECT *
+    stars = find_select_stars(masked)
+    if stars:
+        for pos in stars:
+            if is_execute:
+                add("BLOCKED", "SELECT-STAR", pos,
+                    "执行路径禁止 SELECT * / 别名.*，必须显式列出需要的列",
+                    "取回全部列放大网络/内存开销，且表结构变更会静默改变结果集",
+                    ["逐个列出所需字段", "只取用于关联/比较/输出的最小列集合"])
+            else:
+                add("WARN", "SELECT-STAR-OUTPUT", pos,
+                    "输出脚本使用了 SELECT * / 别名.*",
+                    "下游执行者可能取回不必要的大字段，结果依赖表结构",
+                    ["改为显式列名；确实需要全列时在注释中说明原因"])
+
+    # Multi-table / self-join / CTE scope checks ------------------------------
+    scopes = split_ref_scopes(masked, ctes)
+    all_refs = scopes["all"]
+    main_refs = scopes["main"]
+    name_counts: dict[str, int] = {}
+    for ref in all_refs:
+        name_counts[ref["name"]] = name_counts.get(ref["name"], 0) + 1
+    dup_names = {n: c for n, c in name_counts.items() if c >= 2}
+    distinct_all = set(name_counts)
+
+    if dup_names:
+        if is_execute:
+            pos = next(r["start"] for r in all_refs if r["name"] in dup_names)
+            names = ", ".join(sorted(dup_names))
+            add("BLOCKED", "SAME-TABLE-MULTI-REF", pos,
+                f"同一张原表在同一语句中被引用多次（{names}）：自连接/多日直连/多日 CTE 均属此类",
+                "数据库会对原表反复扫描并在库内做连接放大，执行时间与资源不可控",
+                ["拆成按日/按批的单表单次查询，小批量取回本机后用代码关联比较",
+                 "只做单日单表聚合后本机合并；不要改写为不同 CTE 继续在库内 JOIN"])
+        else:
+            # output path: WITH-style per-scope wrapping is allowed
+            offending = False
+            # refs inside main region that duplicate physical tables (CTE names excluded from refs)
+            main_dup = {}
+            for ref in main_refs:
+                main_dup[ref["name"]] = main_dup.get(ref["name"], 0) + 1
+            if any(c >= 2 for c in main_dup.values()):
+                offending = True
+            for idx, refs in enumerate(scopes["ctes"]):
+                cnt: dict[str, int] = {}
+                for ref in refs:
+                    cnt[ref["name"]] = cnt.get(ref["name"], 0) + 1
+                if any(c >= 2 for c in cnt.values()):
+                    offending = True
+            if not ctes:
+                offending = True
+            if offending:
+                pos = next(r["start"] for r in all_refs if r["name"] in dup_names)
+                names = ", ".join(sorted(dup_names))
+                add("WARN", "SAME-TABLE-MULTI-REF-OUTPUT", pos,
+                    f"同一张原表被引用多次（{names}）且未用 WITH ... AS 分步封装",
+                    "数据库可能对原表反复扫描；直接自连接/多日别名易造成重复扫描和结果膨胀",
+                    ["用 WITH ... AS 将各日/各分支先过滤、聚合成独立结果集再 JOIN（每步只扫描一次）",
+                     "或改为单次扫描条件聚合，或按日分次查询在本机比较"])
+
+    if len(distinct_all) >= 2 and not ctes:
+        join_m = re.search(r"\bJOIN\b", masked, re.I)
+        if join_m:
+            level = "WARN"
+            if is_execute:
+                add(level, "MULTI-TABLE-JOIN", join_m.start(),
+                    "单语句内直接 JOIN 多个物理表",
+                    "多表连接可能触发大结果集与大扫描；若结果仅用于比对，库内连接风险更高",
+                    ["确认连接键有索引且两侧都有过滤条件",
+                     "若仅是结果集关联，改为分表小批量取回本机代码关联"])
+            else:
+                add(level, "MULTI-TABLE-JOIN-OUTPUT", join_m.start(),
+                    "输出脚本直接 JOIN 多个原表，未用 WITH ... AS 先过滤/聚合",
+                    "原表可能被反复扫描或产生大中间结果",
+                    ["先用 WITH ... AS 分别过滤/聚合，再按连接键 JOIN",
+                     "显式列名并确保每个 JOIN 带 ON"])
+
+    if len(distinct_all) >= 2 and ctes and main_refs:
+        join_m = re.search(r"\bJOIN\b", masked, re.I)
+        if join_m and len(set(r["name"] for r in main_refs)) >= 1:
+            add("WARN", "MIXED-RAW-TABLE-JOIN", join_m.start(),
+                "WITH 之后的主查询仍直接连接原表",
+                "主查询直接扫描原表会绕开 WITH 分步过滤，造成重复扫描",
+                ["把主查询直连的原表也放进 WITH 中先过滤/聚合再使用"])
+
+    # Multi-day IN/OR
+    multiday = find_multiday_patterns(stmt_orig, masked)
+    for pos, msg in multiday:
+        if is_execute:
+            add("WARN", "MULTI-DAY-SCAN", pos,
+                f"单条查询内包含多日过滤：{msg}",
+                "多日一次查询会扩大单次扫描/结果集，失败重试成本高，且无法隔离单日问题",
+                ["按日拆成多次小批量查询，取回本机后用代码比较/合并",
+                 "或先单日聚合，再逐日校验"])
+        else:
+            add("WARN", "MULTI-DAY-OUTPUT", pos,
+                f"输出脚本单条语句处理多日：{msg}",
+                "若数据库无法有效分区裁剪，可能重复扫描或产生较大中间结果",
+                ["用 WITH ... AS 按日拆分过滤/聚合后 JOIN，或改为单次扫描 CASE 条件聚合",
+                 "按日分次执行在本机比较同样可行"])
+
+    # No filter scan (only for statements that read a physical table)
+    if stmt_type == "SELECT" and all_refs:
+        if not re.search(r"\bWHERE\b", masked, re.I):
+            add("WARN", "NO-FILTER-SCAN", 0,
+                "查询未发现任何 WHERE 过滤条件，可能扫描全表",
+                "大表全表扫描耗时、占资源，且返回行数不可控",
+                ["补充日期/分区键/主键或选择性高的过滤条件",
+                 "先执行 COUNT/抽样确认行数，再小批量取数"])
+
+    # Estimated row limit advisory note (not a finding)
+    if is_execute and stmt_type == "SELECT":
+        has_limit = bool(re.search(
+            r"(?i)\b(LIMIT|FETCH\s+(?:FIRST|NEXT)|ROWNUM|TOP\s*\(?\s*\d+|SAMPLE)\b", masked))
+        if not has_limit:
+            notes.append("建议：执行取数时使用分页/分批（LIMIT/FETCH/ROWNUM/TOP 或游标）限制单次返回行数")
+
+    # --- write statements ---------------------------------------------------
+    if stmt_type in {"UPDATE", "DELETE", "MERGE"}:
+        where_top = top_level_where(masked)
+        has_on_top = has_top_level_kw(masked, "ON")
+        if stmt_type == "MERGE" and not has_on_top:
+            add("BLOCKED", "MERGE-NO-ON", 0,
+                "MERGE 缺少 ON 连接条件",
+                "可能产生非预期匹配/笛卡尔积并误更新大量数据",
+                ["补充 MERGE ON 匹配条件，并先 SELECT 确认匹配行数"])
+        if not where_top and stmt_type in {"UPDATE", "DELETE"}:
+            if is_execute:
+                add("BLOCKED", "EXEC-UNBOUNDED-WRITE", 0,
+                    f"执行路径禁止无 WHERE 的 {stmt_type}（全表写操作）",
+                    "将修改/删除整表数据，几乎必然造成事故且难以恢复",
+                    ["先在 SELECT 上确认目标行与条件，再补 WHERE 与主键/日期限制",
+                     "由使用人员确认影响行数、备份与事务/回滚方案后单独执行"])
+            else:
+                add("WARN", "OUTPUT-UNBOUNDED-WRITE", 0,
+                    f"输出脚本包含无 WHERE 的 {stmt_type}（全表写操作，高风险）",
+                    "执行者若直接运行将修改/删除整表数据，回滚成本极高",
+                    ["在脚本中以醒目标注高风险，并写明影响行数预估、备份、事务与回滚 SQL",
+                     "若脚本当下不打算全表操作，先补 WHERE 条件"])
+        else:
+            if is_execute:
+                add("WARN", "WRITE-DML", 0,
+                    f"执行路径包含 {stmt_type} 写操作",
+                    "写操作会改变库内数据；条件错误或锁等待会造成数据异常",
+                    ["先跑同条件 SELECT COUNT(*) 确认影响行数",
+                     "确认在事务内执行、可回滚并已备份",
+                     "确认账号/库实例正确，避免误写生产"])
+            else:
+                add("WARN", "OUTPUT-WRITE-DML", 0,
+                    f"输出脚本包含 {stmt_type} 写操作",
+                    "执行脚本者若未确认影响行数或未在事务内执行，可能误改数据",
+                    ["脚本头部注明影响行数预估、备份、BEGIN/COMMIT/ROLLBACK 方案",
+                     "使用前先在同条件 SELECT 下核对目标行"])
+        return stmt_type, findings, notes
+
+    if stmt_type in {"INSERT", "REPLACE"}:
+        if is_execute:
+            add("WARN", "EXEC-INSERT", 0,
+                f"执行路径包含 {stmt_type} 写入语句",
+                "会写入/替换数据，重复执行可能产生重复或覆盖",
+                ["确认目标表、列清单与值；批量写入使用小批次与事务",
+                 "确认幂等/去重策略与回滚方案"])
+        else:
+            add("WARN", "OUTPUT-INSERT", 0,
+                f"输出脚本包含 {stmt_type} 写入语句",
+                "执行者可能需要校验幂等、冲突处理与事务边界",
+                ["显式列出列名，不使用依赖表结构顺序的裸 INSERT",
+                 "注明批次、事务和重复执行时的幂等处理"])
+        return stmt_type, findings, notes
+
+    if stmt_type == "SELECT":
+        return stmt_type, findings, notes
+
+    # Values / anything else recognized
+    return stmt_type, findings, notes
+
+
+def audit_sql(
+    sql: str,
+    intent: str = "execute",
+    context: str | None = None,
+) -> AuditResult:
+    """Audit SQL text.
+
+    intent: 'execute' | 'output' | 'auto'. With 'auto', context text (user
+    request or command) is classified; without context default is execute.
+    """
+    signals: list[str] = []
+    if intent == "auto":
+        intent, reason, signals = classify_intent(context, default="execute")
+    else:
+        intent = intent.lower()
+        reason = "显式指定为执行路径" if intent == "execute" else "显式指定为输出脚本路径（AI 不执行）"
+        if context:
+            _, _, signals = classify_intent(context)
+
+    masked = mask_sql(sql)
+    spans = split_statements(masked)
+    findings: list[Finding] = []
+    stmt_infos: list[dict[str, Any]] = []
+    notes: list[str] = []
+
+    if not spans:
+        notes.append("未发现可审计的 SQL 语句（空文件或只有注释）")
+
+    for start, end in spans:
+        stmt_masked = masked[start:end]
+        stmt_orig = sql[start:end]
+        stmt_type, stmt_findings, stmt_notes = _audit_single_statement(
+            stmt_orig, stmt_masked, start, sql, intent)
+        stmt_infos.append({
+            "type": stmt_type,
+            "line": line_at(sql, start),
+            "snippet": snippet_at(sql, start, 80),
+        })
+        findings.extend(stmt_findings)
+        for n in stmt_notes:
+            if n not in notes:
+                notes.append(n)
+
+    # stable sort by line then level (BLOCKED first)
+    level_order = {"BLOCKED": 0, "WARN": 1}
+    findings.sort(key=lambda f: (f.line, level_order.get(f.level, 2), f.rule))
+    if len(spans) > 1:
+        notes.append(f"多语句脚本共 {len(spans)} 条，已逐条审计；任一 BLOCKED 则整体 BLOCKED")
+
+    return AuditResult(
+        intent=intent,
+        intent_reason=reason,
+        intent_signals=signals,
+        statement_types=stmt_infos,
+        findings=findings,
+        notes=notes,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Rendering / CLI
+# ---------------------------------------------------------------------------
+
+def render_text(result: AuditResult) -> str:
+    lines: list[str] = []
+    lines.append(f"审计结论：{result.verdict}")
+    lines.append(f"意图：{result.intent}（{result.intent_reason}）")
+    if result.intent_signals:
+        lines.append("意图信号：" + "; ".join(result.intent_signals))
+    if result.statement_types:
+        types = ", ".join(f"{s['type']}@{s['line']}" for s in result.statement_types[:20])
+        more = f" …共{len(result.statement_types)}条" if len(result.statement_types) > 20 else ""
+        lines.append("语句类型：" + types + more)
+    if result.findings:
+        lines.append("命中项：")
+        for idx, f in enumerate(result.findings, 1):
+            lines.append(f"{idx}. [{f.level}] {f.rule}（行 {f.line}）")
+            lines.append(f"   触发位置：{f.snippet}")
+            lines.append(f"   原因：{f.reason}")
+            lines.append(f"   风险：{f.risk}")
+            lines.append("   可选优化：")
+            for s_idx, s in enumerate(f.suggestions, 1):
+                lines.append(f"   {s_idx}) {s}")
+    else:
+        lines.append("检查项：未命中任何红线")
+    for n in result.notes:
+        lines.append(f"提示：{n}")
+    if result.verdict == "BLOCKED":
+        lines.append("是否执行：否")
+        lines.append("需要使用人员确认：是（先修改或明确豁免后再重新审计）")
+    elif result.verdict == "WARN":
+        lines.append("是否执行：需使用人员确认后才可继续")
+        lines.append("需要使用人员确认：是")
+    else:
+        lines.append("是否执行：是")
+    return "\n".join(lines)
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="sql-audit static pre-execution SQL auditor")
+    parser.add_argument("--file", "-f", help="SQL file path (UTF-8/GB18030 auto-detect)")
+    parser.add_argument("--sql", "-s", help="SQL text directly")
+    parser.add_argument("--command", help="Command text to auto-classify (execute vs output); "
+                                          "if no --file/--sql, extract SQL from the command")
+    parser.add_argument("--intent", "-i", choices=["execute", "output", "auto"], default="auto",
+                        help="Audit intent; auto requires --context/--command, else defaults to execute")
+    parser.add_argument("--context", help="User request or execution command text for intent auto-detection")
+    parser.add_argument("--json", action="store_true", help="Output JSON result")
+    args = parser.parse_args(argv)
+
+    if not (args.file or args.sql or args.command):
+        parser.error("需要 --file、--sql 或 --command 之一")
+
+    sql_fragments: list[str] = []
+    if args.file or args.sql:
+        sql_fragments = [read_sql_input(args.file, args.sql)]
+    else:
+        try:
+            import sql_guard_hook  # local module in scripts/
+            sql_fragments = sql_guard_hook.extract_sql_from_command(args.command, None)[0] or []
+        except Exception as exc:  # pragma: no cover
+            print(f"ERROR 无法从命令提取 SQL: {exc}", file=sys.stderr)
+            return 3
+        if not sql_fragments:
+            print("ERROR 未从 --command 中提取到 SQL 字面量/文件，请改用 --file 或 --sql", file=sys.stderr)
+            return 3
+
+    sql = "\n;\n".join(sql_fragments)
+    context = args.context or args.command
+    intent = args.intent
+    if args.intent == "auto" and not context:
+        intent = "execute"  # no context: conservative default
+
+    result = audit_sql(sql, intent=intent, context=context)
+    if args.json:
+        print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+    else:
+        print(render_text(result))
+    return {"PASS": 0, "WARN": 1, "BLOCKED": 2}[result.verdict]
+
+
+def read_sql_input(file_path: str | None, sql_text: str | None) -> str:
+    if sql_text is not None:
+        return sql_text
+    assert file_path is not None
+    p = Path(file_path)
+    data = p.read_bytes()
+    for enc in ("utf-8-sig", "utf-8", "gb18030"):
+        try:
+            return data.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    raise ValueError(f"无法解码 SQL 文件（尝试 utf-8/gb18030 均失败）: {p}")
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError) as exc:
+        print(f"ERROR {exc}", file=sys.stderr)
+        sys.exit(3)
