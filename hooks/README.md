@@ -69,7 +69,15 @@ hooks:
       timeout: 15
 ```
 
-自检：`hermes hooks test pre_tool_call`（用合成载荷跑一遍），然后**真跑一条 DML 命令**看是否被拦——只测 `hermes hooks list` 不算验证。`hermes hooks doctor` 可查配置是否被读到。
+自检：`hermes hooks test pre_tool_call`（用合成载荷跑一遍），然后**真跑一条 DML 命令**看是否被拦——只测 `hermes hooks list` 不算验证。`hermes hooks doctor` 可查配置是否被读到、是否已授权。
+
+本机实测（Hermes 0.22.x 网关，2026-12-23）：
+
+- `action:"block"` → 工具调用被拦，工具结果直接就是审计结论；`action:"approve"` → 走 `approval.gate`（日志 `Approval prompt handed to gateway notifier`，桌面弹出待批准），批准后命令照常执行；PASS → 静默放行。整次钩子调用约 0.3–0.4 s。
+- **授权后不用重启**：网关约每 30 秒同步一次 allowlist（`agent/shell_hooks/consent.py` 的 `revoke()` 注释写明），本次是会话中途写 allowlist 的，约 7 秒后日志出现 `shell hook registered`，当场生效。反过来 `hermes hooks revoke` 也是约 30 秒内生效。
+- **WARN 在无人值守场景是失败关闭，不是卡住**：cron 等没有交互用户/网关的上下文里，`approve` 直接以 `BLOCKED: ... no interactive user or gateway is present to approve it` 拒绝（`approval/gate.py`），不会静默放行，也不会无限等。
+- **WARN 上点「always」不会放行整个工具**：`rule_key` 为空时按 `工具名 + 审计结论哈希` 记账（`approval/gate.py:1455`），所以 always 只覆盖那条结论文本本身（含行号，基本等效一次），不会顺手把 `terminal` 全部免审。
+- **别用 heredoc 写含 SQL 文本的文件**：钩子审的是整条命令，`cat > x.mjs <<'JS' ... SELECT * FROM t ... JS` 会被当执行审计并 `[BLOCKED] SELECT-STAR`。生成这类文件用 `write_file`（不在 `matcher` 覆盖范围内），或者先写成 `.sql` 再用 `--file --intent execute` 单独审。
 
 ### Codex CLI
 
