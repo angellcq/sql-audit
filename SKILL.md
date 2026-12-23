@@ -1,6 +1,7 @@
 ---
 name: sql-audit
 description: Use when 执行/输出/审查/优化 SQL 前：先识别意图再全类语句审计。
+version: 0.2.0
 ---
 
 # SQL 执行前审计（sql-audit）
@@ -38,6 +39,15 @@ description: Use when 执行/输出/审查/优化 SQL 前：先识别意图再�
 4. 写操作脚本（UPDATE/DELETE/INSERT/DDL/DCL）必须注明：预计影响行数、事务边界（BEGIN/COMMIT/ROLLBACK）、备份与回滚方案；无 WHERE 的 UPDATE/DELETE 属于高风险，必须显式提示。
 
 ## 审计脚本
+
+脚本位于**技能目录**下的 `scripts/`，不是当前工作目录。按项目 cwd 直接写相对路径会找不到文件；用绝对路径，或先 `cd` 到技能目录：
+
+```bash
+# 通用写法：SKILL_DIR = 本技能所在目录（skill_view 返回的 skill_dir）
+python "$SKILL_DIR/scripts/audit_sql.py" --file query.sql --intent auto
+# Windows 本机安装后的实际路径（示例）
+python "C:/Users/<user>/AppData/Local/hermes/skills/sql-audit/scripts/audit_sql.py" --file query.sql --intent auto
+```
 
 ```bash
 # 审计 SQL 文件（默认执行路径）；--intent auto 自动识别
@@ -132,14 +142,49 @@ python scripts/audit_sql.py --file report.sql --intent output --header-out repor
 
 - 从即将执行的命令中自动识别数据库客户端（`sqlcmd`/`psql`/`mysql`/`sqlite3`/`duckdb`/`sqlplus`/`disql` 等）、脚本内驱动+执行调用（`dmPython`/`pyodbc`/`psycopg2`/`pymysql`/`oracledb`/`sqlite3.connect`/`duckdb.connect`/JDBC/`.execute(` 等）、以及带 `.sql` 参数的脚本/解释器（`python run_sql.py q.sql` 等）。
 - 不是执行 SQL 的命令（编辑、`cat`、写文件、git 等）直接放行。
-- 识别为执行 SQL 时提取 SQL（命令中的 SQL 字面量、heredoc、`.sql` 文件、脚本内 `.execute("...")` 字面量）并按 execute 路径审计：BLOCKED 拦截（`deny`）；WARN 不直接执行、要求确认（`ask`）；PASS 静默放行；无法提取 SQL 默认拦截（需先审计；显式设 `SQL_AUDIT_ALLOW_UNPARSED=1` 才放行）。
+- 识别为执行 SQL 时提取 SQL（命令中的 SQL 字面量、heredoc、`.sql` 文件、脚本内 `.execute("...")` 字面量）并按 execute 路径审计：BLOCKED 拦截；WARN 按该 harness 的方言升级为「确认/人工审批」，**没有确认档的 harness（Codex、OpenCode）一律按拒绝处理**——WARN 不是执行许可；PASS 静默放行；无法提取 SQL 默认拦截（需先审计；显式设 `SQL_AUDIT_ALLOW_UNPARSED=1` 才放行）。
 - 可通过环境变量 `SQL_AUDIT_EXEC_PATTERNS`（`:` 分隔正则）追加项目自定义的执行入口。
 - 手动自检：`python scripts/sql_guard_hook.py --command "<命令>" [--cwd <目录>]`（非 Hook 环境用此方式，或先提取 SQL 再跑 `audit_sql.py`）。手动模式的退出码就是结论：`0` PASS / `1` WARN / `2` BLOCKED。
-- **适配层只翻译协议，不重复审计逻辑。** 同一份 stdin 输入可用 `--format` 切换输出方言：`claude-code`（默认，`hookSpecificOutput` JSON，退出码恒 0）、`generic-json`（`{"decision": "allow|ask|deny", "reason": ...}`）、`exit-code`（stdout 空、原因走 stderr，退出码 0 放行 / 1 需确认 / 2 拒绝）。非 Claude Code 的 harness 只要能把命令字符串或含 `command`/`cwd` 的 JSON 喂进来，就能复用全部审计规则。
-- `hooks/claude_code_hooks.json` 是 Claude Code 的就绪配置：替换 `C:/path/to/sql-audit` 为技能实际目录后合并进项目的 `.claude/settings.json`。注意它的 `matcher` 是 `"Bash"`，**只覆盖 Bash 工具里的命令**；执行若发生在别的工具（MCP 数据库服务器、其他 Agent 的执行工具）不会触发。各 harness 的接法、方言对照表与自检命令见 `hooks/README.md`。
-- 具体某家 harness 的配置文件字段以该产品当前文档为准；本技能不预置未经验证的第三方配置模板，避免「看起来接上了、实际静默失效」。
+- **适配层只翻译协议，不重复审计逻辑。** 同一份 stdin 输入可用 `--format` 切换输出方言，**每个 harness 必须选对，选错等于静默放行**：
+
+  | `--format` | 输出形状 | WARN 映射 | 用于 |
+  | --- | --- | --- | --- |
+  | `claude-code`（默认） | `hookSpecificOutput` JSON | `ask`（弹确认） | Claude Code |
+  | `codex` | 同上 | **`deny`**（Codex 不支持 `ask`，会被判为钩子失败并继续执行） | Codex CLI |
+  | `hermes` | `{"action": "block\|approve", "message": ...}` | `approve`（升级人工审批；Hermes 只认 action=block 或退出码 2） | Hermes Agent |
+  | `generic-json` | `{"decision": "allow\|ask\|deny", "reason": ...}` | `ask` | 自研工作台 |
+  | `exit-code` | stdout 空、原因走 stderr | 退出码 1 | 只能看退出码的适配层（如 OpenCode 插件） |
+
+- `hooks/claude_code_hooks.json` 是 Claude Code 的就绪配置：替换 `C:/path/to/sql-audit` 为技能实际目录后合并进项目的 `.claude/settings.json`。注意它的 `matcher` 是 `"Bash"`，**只覆盖 Bash 工具里的命令**；执行若发生在别的工具（MCP 数据库服务器、其他 Agent 的执行工具）不会触发。Hermes / Codex / OpenCode 的就绪写法、装完必须做的验证（Codex 的 `/hooks` 信任、Hermes 的 `hooks test` + 真命令实测）见 `hooks/README.md`；OpenCode 插件在 `hooks/opencode/sql-audit.ts`。
+- 具体某家 harness 的配置文件字段以该产品当前文档为准；本技能只预置已核对过的写法，其余不猜——**未验证的钩子等于没有钩子**，只是看起来接上了。
+- **接非 Claude Code 的 harness 前先读 `references/harness-hooks.md`**：四家（Claude Code / Codex / OpenCode / Hermes）的载体、阻塞语义、静默失效点，以及「WARN 不能统一按 ask 处理」的方言映射——Codex 不支持 `ask`，会标记钩子失败后继续执行，等于净放行；它的非 managed 钩子还必须先 `/hooks` 信任，否则被跳过。挂不上时的 L0–L4 降级阶梯也在该文件。
 
 **没有钩子的环境必须明确降级，不能假装已拦截。** harness 不支持外部命令钩子时，既没有自动拦截也没有告警：每次执行前手动跑 `scripts/audit_sql.py --file <sql> --intent execute` 并把输出贴出来，交付时用 `--emit-header` 把结论写进脚本头。没有 hook 就等于控制点在人，不能声称“已拦截”。
+
+## 拦截强度分级：哪些是真拦截，哪些只是留痕
+
+| 级别 | 手段 | 能不能真的挡住 | 边界 |
+| --- | --- | --- | --- |
+| L0 | 数据库只读身份/只读账号 | **能**（唯一与 SQL 内容无关的兜底） | 所有写操作都会失败，与客户端、harness、是否绕过 AI 无关 |
+| L1 | 统一安全执行器（wrapper + 参数白名单） | **能** | 只覆盖走该入口的执行，绕过入口即失效 |
+| L2 | 交付闸门：`--emit-header` + 交付时贴审计输出与退出码 | **不能** | 留痕，不是门禁；没有执行者去检查 |
+| L3 | 仓库 pre-commit / CI 扫描入库的 `.sql` | 部分 | 只覆盖提交进仓库的脚本，不覆盖临时执行 |
+| L4 | 声明层：AGENTS.md / 技能纪律 / 对话强调 | **不能** | 仍是提示词，模型可以选择不照做 |
+| — | PreToolUse 钩子（`sql_guard_hook.py`） | **能**（在该 harness、该工具范围内） | 只覆盖钩子挂到的工具与命令形状；MCP 数据库工具、GUI 客户端、别人机器上的执行都不在其内 |
+
+**L2 条款（交付闸门）**：
+
+1. 交付 `.sql` 必须带 `--emit-header` 生成的声明，`OUTPUT_PASS` / `WARN` / `BLOCKED` 一律要带；不带声明的脚本视为未审。
+2. 交付时把审计输出与退出码一起贴出（`0` PASS 或 OUTPUT_PASS / `1` WARN / `2` BLOCKED）。只贴结论不贴退出码、或只口头说“已审”，都算没审。
+3. 声明只记录“当时是什么结论”，**不防篡改**：改动 SQL 后必须重新审计；声明里刻意不放行号（行号会漂移）。
+4. 贴出的 `OUTPUT_PASS` 只证明脚本写法过审，**不证明可以执行**；执行前必须再走一次 `--intent execute`。
+
+**L4 条款（声明层）**：
+
+1. AGENTS.md、记忆、对话里的强调都只是提示词，**不得据此声称“已拦截”**；它们只提高“模型会先审计”的概率。
+2. 声明层只沿「git 根 → 当前目录」的 AGENTS.md 链加载，换项目、换工作目录即失效；文件过长会被上下文预算截断，注入扫描命中时整份文件会被替换成 `[BLOCKED: ...]` 而不加载。
+3. 声明层能约束“愿不愿意先审计”，不能约束“命令是否真的被执行”。要真的挡住，必须有 L0/L1，或该 harness 上的钩子。
+4. 既没有钩子、也没有 L0/L1 时，按 L2 逐条手动审计，并**明确告知使用者当前是「无自动拦截」状态**——把 L4 当门禁是最常见也最危险的误报。
 
 ## 工作区规则文件（声明层，可选）
 
@@ -177,7 +222,11 @@ sql-audit/
 │   └── ensure_agents_rule.py
 ├── hooks/
 │   ├── README.md
-│   └── claude_code_hooks.json
+│   ├── claude_code_hooks.json
+│   └── opencode/
+│       └── sql-audit.ts
+├── references/
+│   └── harness-hooks.md
 └── tests/
     └── test_audit.py
 ```

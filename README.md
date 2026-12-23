@@ -14,24 +14,43 @@
 ├── README.md
 ├── scripts/
 ├── hooks/
+├── references/
 └── tests/
 ```
 
 Claude Code 用户可以把 `hooks/claude_code_hooks.json` 合并到项目的 `.claude/settings.json`，并把命令里的 `C:/path/to/sql-audit` 替换为本仓库的实际路径。该配置的 `matcher` 是 `"Bash"`，只覆盖 Bash 工具里的命令；执行若发生在别的工具（MCP 数据库服务器等）不会触发。
 
-其他 harness 按自己的能力选一种接法（审计逻辑同一份，只是输出方言不同，详见 `hooks/README.md`）：
+Hermes Agent 用户把本仓库复制到 `%LOCALAPPDATA%\hermes\skills\sql-audit\`（或 `$HERMES_HOME/skills/sql-audit/`）即可被技能系统加载；要变成**真拦截**还得在 `config.yaml` 里挂上钩子（首次运行会弹一次授权，记进 `shell-hooks-allowlist.json`）：
 
-| `--format` | stdout | 退出码 |
-|---|---|---|
-| `claude-code`（默认） | `hookSpecificOutput` JSON | 恒 0 |
-| `generic-json` | `{"decision": "allow\|ask\|deny", "reason": ...}` | 恒 0 |
-| `exit-code` | 空（原因走 stderr） | 0 放行 / 1 需确认 / 2 拒绝 |
+```yaml
+hooks:
+  pre_tool_call:
+    - matcher: "terminal|execute_code"     # 整串正则匹配，不是 glob
+      command: '"C:/Users/<user>/AppData/Local/hermes/venv/Scripts/python.exe" "C:/Users/<user>/AppData/Local/hermes/skills/sql-audit/scripts/sql_guard_hook.py" --format hermes'
+      timeout: 15
+```
+
+装完先用 `hermes hooks test pre_tool_call` 自检，再**真跑一条 DML 命令**看是否被拦——只跑 `hermes hooks list` 不算验证。
+
+其他 harness 按其能力选一种接法（审计逻辑同一份，只是输出方言不同，详见 `hooks/README.md`）：
+
+| `--format` | stdout | 退出码 | 用于 |
+|---|---|---|---|
+| `claude-code`（默认） | `hookSpecificOutput` JSON | 恒 0 | Claude Code（WARN → `ask`） |
+| `codex` | 同上 | 恒 0 | Codex CLI（WARN → `deny`：它不支持 `ask`，会判钩子失败后继续执行） |
+| `hermes` | `{"action": "block\|approve", "message": ...}` | 恒 0 | Hermes Agent（WARN → `approve`，转人工审批） |
+| `generic-json` | `{"decision": "allow\|ask\|deny", "reason": ...}` | 恒 0 | 自研工作台 |
+| `exit-code` | 空（原因走 stderr） | 0 放行 / 1 需确认 / 2 拒绝 | 只能看退出码的适配层 |
+
+OpenCode 没有 `hooks.json`，用插件 `hooks/opencode/sql-audit.ts`（薄壳，调用 `--command` 模式，BLOCKED/WARN 都抛错阻断）。
 
 没有钩子的 Agent 只能手动兜底，并且必须明确「降级 = 无自动拦截、无告警」：
 
 ```bash
 python scripts/sql_guard_hook.py --command "<即将执行的命令>" --cwd <工作目录>   # 0/1/2 即结论
 ```
+
+完整拦截强度分级（L0 只读账号 / L1 安全执行器 / L2 交付声明 / L3 CI 扫描 / L4 声明层）见 `SKILL.md` 同名章节与 `references/harness-hooks.md`。
 
 ## 两种路径
 
@@ -103,3 +122,16 @@ python -m unittest discover -s tests -v
 ## 边界
 
 `audit_sql.py` 只做静态词法/结构审计，不连接数据库，不依赖特定数据库方言。动态拼接 SQL、存储过程/函数内部、视图定义、触发器内部逻辑，需要显式提供定义或由使用人员确认，不能默认为安全。
+
+## 变更记录
+
+**v0.2.0**（当前）
+
+- 钩子方言从 3 种扩到 5 种：新增 `hermes`（WARN → `approve` 转人工审批）与 `codex`（WARN → `deny`，因为 Codex 不支持 `ask`）；Hermes 的 `execute_code` 载荷（程序在 `code` 字段）现在也会被审计。
+- 新增 OpenCode 插件 `hooks/opencode/sql-audit.ts`：薄壳调用 `--command` 模式，BLOCKED/WARN 一律抛错（OpenCode 没有确认档）。
+- `SKILL.md` 新增「拦截强度分级 L0–L4」，明确 L2 交付声明与 L4 声明层**都不能拦截**，禁止据此声称「已拦截」。
+- 新增 `references/harness-hooks.md`（四家 harness 的钩子能力、静默失效点、方言映射）。
+
+**v0.1.0**
+
+- 首次发布：意图判定（execute / output）、全类语句审计、`sql_guard_hook.py`（claude-code / generic-json / exit-code 三方言）、`ensure_agents_rule.py` 版本化规则块、`--emit-header` / `--header-out` 交付声明。

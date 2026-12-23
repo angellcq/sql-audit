@@ -6,11 +6,22 @@ Detects whether a shell command is about to execute SQL (DB client CLI, driver
 audits the extracted SQL in "execute" intent.
 
 Modes:
-  * stdin JSON (Claude Code PreToolUse hook by default): emits hookSpecificOutput
-    JSON. Same payload in, different dialect out via --format:
-      claude-code  : Claude Code hookSpecificOutput JSON, exit code always 0.
+  * stdin JSON (Claude Code PreToolUse hook by default): same payload in,
+    different dialect out via --format:
+      claude-code  : hookSpecificOutput JSON, exit code always 0; WARN -> ask.
+      codex        : same hookSpecificOutput shape, but WARN -> deny. Codex
+                     parses permissionDecision "ask" and then treats the hook
+                     run as FAILED and continues the tool call, so mapping WARN
+                     to ask there is a silent allow.
+      hermes       : {"action": "block|approve", "message": "..."} on stdout,
+                     exit 0. Hermes only blocks on action=block / exit 2; any
+                     other non-zero exit is reported and the call continues, so
+                     WARN must be action=approve (escalate to a human gate).
       generic-json : {"decision": "allow|ask|deny", "reason": "..."}, exit 0.
       exit-code    : stdout empty, reason on stderr, exit 0 allow / 1 ask / 2 deny.
+    Payloads that carry the code in a `code` field (Hermes execute_code) are
+    audited the same way as `command` — otherwise a matcher that covers that
+    tool would pass SQL through silently.
   * --command "<cmd>" [--cwd DIR]: manual check, prints audit result and returns
     0 PASS / 1 WARN / 2 BLOCKED — usable directly as a generic adapter.
 
@@ -27,6 +38,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import sys
 from pathlib import Path
 from typing import Any, Optional
@@ -480,15 +492,35 @@ def _hook_json(decision: str, reason: str) -> str:
 # Output dialects for stdin mode. The audit logic is identical; only the
 # transport differs so that a harness other than Claude Code can consume it.
 #   claude-code  : Claude Code PreToolUse JSON on stdout, exit code always 0.
+#   codex        : same hookSpecificOutput shape, but WARN is emitted as deny —
+#                  Codex parses "ask" and then reports the hook as failed and
+#                  continues the call, which is a silent allow.
+#   hermes       : {"action": "block|approve", "message": "..."} on stdout.
+#                  Only action=block (or exit 2) blocks; "approve" escalates to
+#                  Hermes' human approval gate, so WARN is never a free pass.
 #   generic-json : {"decision": "allow|ask|deny", "reason": "..."} on stdout.
 #   exit-code    : nothing on stdout, reason on stderr, exit 0 allow / 1 ask / 2 deny.
-HOOK_FORMATS = ("claude-code", "generic-json", "exit-code")
+HOOK_FORMATS = ("claude-code", "codex", "hermes", "generic-json", "exit-code")
 _EXIT_BY_DECISION = {"allow": 0, "ask": 1, "deny": 2}
+_CODEX_WARN_NOTE = ("注：Codex 不支持 permissionDecision=ask（解析该值后会把本次钩子判为失败"
+                    "并继续执行工具调用，等于放行），因此 WARN 也按 deny 处理。")
 
 
 def _emit_decision(decision: str, reason: str, output_format: str) -> None:
     if output_format == "claude-code":
         print(_hook_json(decision, reason))
+    elif output_format == "codex":
+        if decision == "ask":
+            decision = "deny"
+            reason = f"{reason}\n{_CODEX_WARN_NOTE}"
+        print(_hook_json(decision, reason))
+    elif output_format == "hermes":
+        if decision == "deny":
+            print(json.dumps({"action": "block", "message": reason}, ensure_ascii=False))
+        elif decision == "ask":
+            # No "ask" in Hermes: approve hands the decision to a human gate.
+            print(json.dumps({"action": "approve", "message": reason}, ensure_ascii=False))
+        # allow: emit nothing — no hook opinion, the tool call proceeds.
     elif output_format == "generic-json":
         print(json.dumps({"decision": decision, "reason": reason}, ensure_ascii=False))
     else:  # exit-code
@@ -537,6 +569,14 @@ def run_hook_stdin(output_format: str = "claude-code") -> int:
     if not isinstance(ti, dict):
         ti = {}
     command = ti.get("command") or ti.get("cmd") or obj.get("command")
+    if not (isinstance(command, str) and command.strip()):
+        # Hermes' execute_code carries the program in `code`. Wrap it as
+        # `python -c <code>` so the existing interpreter + driver-execute rule
+        # applies unchanged: a program that only *writes* SQL text has no driver
+        # call and stays allowed (the output path must not be blocked).
+        code = ti.get("code") or obj.get("code")
+        if isinstance(code, str) and code.strip():
+            command = "python -c " + shlex.quote(code)
     cwd = obj.get("cwd") or ti.get("cwd")
     if not isinstance(command, str) or not command.strip():
         return 0
@@ -569,8 +609,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--cwd", help="Working directory used to resolve referenced files")
     parser.add_argument("--json", action="store_true", help="Manual mode: print JSON")
     parser.add_argument("--format", choices=HOOK_FORMATS, default="claude-code",
-                        help="stdin mode output dialect for harnesses other than Claude Code "
-                             "(claude-code | generic-json | exit-code; default claude-code)")
+                        help="stdin mode output dialect "
+                             "(claude-code | codex | hermes | generic-json | exit-code; "
+                             "default claude-code). Each harness needs its own: hermes maps "
+                             "WARN to action=approve, codex maps WARN to deny.")
     args = parser.parse_args(argv)
 
     if args.command is None or args.command == "-":

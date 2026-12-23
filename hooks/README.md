@@ -18,40 +18,102 @@
 | harness | 文件 | 覆盖范围 |
 | --- | --- | --- |
 | Claude Code | `claude_code_hooks.json` | `PreToolUse` 且 `matcher: "Bash"`，即只覆盖 Bash 工具里的命令 |
+| Hermes Agent | `hooks:` 配置片段（见下） | `pre_tool_call` 且 `matcher: "terminal\|execute_code"`（matcher 是整串正则） |
+| Codex CLI | `hooks.json` 片段（见下） | `PreToolUse`，`Bash`/`exec_command`/`apply_patch` 等；非 managed 钩子须先 `/hooks` 信任 |
+| OpenCode | `opencode/sql-audit.ts` | `tool.execute.before`（1.x）与 `execute.before`（2.x），只拦 bash 类工具 |
 
-Claude Code 的局限要说清：
+每个 harness 的局限都要说清，否则「接上了」只是自我安慰：
 
-- `matcher: "Bash"` 只匹配 Bash 工具。若执行发生在别的工具里（MCP 数据库服务器、子代理自带的执行工具等），本钩子不会触发；
-- 钩子返回 `permissionDecision` 由 Claude Code 解释，`ask` 会弹确认，`deny` 直接拦下；
-- 钩子只在 **Claude Code 这个 harness** 内生效，换个客户端（IDE 插件里的另一套 Agent、命令行 `codex`、自研工作台）配置不通用。
+- **Claude Code**：`matcher: "Bash"` 只匹配 Bash 工具。若执行发生在别的工具里（MCP 数据库服务器、子代理自带的执行工具等），本钩子不会触发；`deny` 直接拦下、`ask` 弹确认。
+- **Hermes Agent**：只有 `action:"block"` 或退出码 2 会拦；**其他非零退出只是「报告后继续」**，所以 WARN 必须映射成 `action:"approve"`（升级人工审批），绝不能靠退出码 1。`pre_tool_call` 的钩子超时是失败关闭（fail-closed），默认超时要给足。
+- **Codex CLI**：`permissionDecision:"ask"` 会被解析后判为「钩子运行失败并继续工具调用」——等于放行，所以 WARN 只能 `deny`。另外非 managed 的钩子要先 `/hooks` 审阅并信任，**改了钩子命令就要重新信任**；没信任的钩子直接跳过。Codex 自己的文档也写明部分工具路径可绕过钩子，别把钩子当完整边界。
+- **OpenCode**：只有「抛异常阻断」一种语义，没有 ask 档，所以 WARN 也抛（否则 WARN 就成了静默放行）。插件是薄壳，判断全在 `sql_guard_hook.py`。
 
 ## 其他 harness 怎么接
 
-`sql_guard_hook.py` 提供了三种输出方言，审计逻辑完全相同（`scripts/sql_guard_hook.py:471-489`）：
+`sql_guard_hook.py` 提供五种输出方言，审计逻辑完全相同：
 
-| `--format` | stdout | stderr | 退出码 |
-| --- | --- | --- | --- |
-| `claude-code`（默认） | `hookSpecificOutput` JSON | — | 恒 0 |
-| `generic-json` | `{"decision": "allow\|ask\|deny", "reason": "..."}` | — | 恒 0 |
-| `exit-code` | 空 | 结论与原因 | 0 放行 / 1 需确认 / 2 拒绝 |
+| `--format` | stdout | stderr | 退出码 | WARN 映射 |
+| --- | --- | --- | --- | --- |
+| `claude-code`（默认） | `hookSpecificOutput` JSON | — | 恒 0 | `ask` |
+| `codex` | 同上（`hookSpecificOutput`） | — | 恒 0 | **`deny`**（ask 不被支持，会被判为钩子失败并放行） |
+| `hermes` | `{"action": "block\|approve", "message": "..."}` | — | 恒 0 | `approve`（升级人工审批） |
+| `generic-json` | `{"decision": "allow\|ask\|deny", "reason": "..."}` | — | 恒 0 | `ask` |
+| `exit-code` | 空 | 结论与原因 | 0 放行 / 1 需确认 / 2 拒绝 | 退出码 1 |
 
 三种接法，按 harness 能力选：
 
 ```bash
 # A. harness 能把命令字符串当参数传进来
 python scripts/sql_guard_hook.py --command "<命令文本>" --cwd "<工作目录>"
-# 退出码 0 PASS / 1 WARN / 2 BLOCKED，可直接当门禁用
+# 退出码 0 PASS / 1 WARN / 2 BLOCKED，可直接当门禁用（OpenCode 插件就走这条）
 
 # B. harness 是「stdin 喂 JSON + 看退出码」
 python scripts/sql_guard_hook.py --format exit-code
 
 # C. harness 是「stdin 喂 JSON + 解析 stdout JSON」
-python scripts/sql_guard_hook.py --format generic-json
+python scripts/sql_guard_hook.py --format generic-json   # 或 hermes / codex / claude-code
 ```
 
-`exit-code` 与 `generic-json` 的 stdin JSON 只要含 `command`（顶层或 `tool_input.command` / `tool_input.cmd`）和可选的 `cwd` 即可，不要求 Claude Code 的字段名。
+`exit-code`、`generic-json`、`hermes`、`codex` 的 stdin JSON 只要含 `command`（顶层或 `tool_input.command` / `tool_input.cmd`）和可选的 `cwd` 即可，不要求 Claude Code 的字段名。Hermes 的 `execute_code` 工具把程序放在 `code` 字段里，钩子会把它按 `python -c <code>` 处理，走同一条「解释器 + 驱动 execute」检测规则——只写 `.sql` 文本、不连库的程序不会被误拦。
 
-具体到某个 harness 的配置文件怎么写（字段名、事件名、超时单位），以该 harness 当前版本的文档为准——钩子协议在变，本仓库不预置未经验证的第三方配置模板，避免看起来接上了、其实静默失效。
+### Hermes Agent
+
+Hermes 有内建 shell hooks（`config.yaml` 的 `hooks:`），首次运行会弹一次授权并记进 `shell-hooks-allowlist.json`：
+
+```yaml
+hooks:
+  pre_tool_call:
+    - matcher: "terminal|execute_code"     # 整串正则匹配，不是 glob
+      command: '"C:/Users/<user>/AppData/Local/hermes/venv/Scripts/python.exe" "C:/Users/<user>/AppData/Local/hermes/skills/sql-audit/scripts/sql_guard_hook.py" --format hermes'
+      timeout: 15
+```
+
+自检：`hermes hooks test pre_tool_call`（用合成载荷跑一遍），然后**真跑一条 DML 命令**看是否被拦——只测 `hermes hooks list` 不算验证。`hermes hooks doctor` 可查配置是否被读到。
+
+### Codex CLI
+
+写入 `%USERPROFILE%\.codex\hooks.json`（或可信项目的 `.codex/hooks.json`，也可 `config.toml` 的 `[hooks]`）：
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|exec_command|apply_patch",
+        "hooks": [
+          { "type": "command", "command": "\"C:/.../python.exe\" \"C:/.../sql-audit/scripts/sql_guard_hook.py\" --format codex", "timeout": 15 }
+        ]
+      }
+    ]
+  }
+}
+```
+
+装完必须做两件事：① 在 Codex 里执行 `/hooks` 审阅并信任该钩子（**改了命令就得重新信任**，未信任会被静默跳过）；② 真跑一条 `SELECT *` 看是否被 deny。注意 Codex 的多个来源钩子会**并发**运行，一个钩子拦不住另一个钩子的启动。
+
+### OpenCode
+
+把 `opencode/sql-audit.ts` 复制到 `~/.config/opencode/plugins/sql-audit.ts`，并让插件找到钩子脚本，三选一：
+
+1. 把 `scripts/sql_guard_hook.py` 一起复制到插件同目录（sidecar，最省事）；
+2. 设 `SQL_AUDIT_HOOK=/abs/path/to/sql_guard_hook.py`；
+3. 走默认探测路径（`$HERMES_HOME/skills/sql-audit/scripts/`、`~/.claude/skills/sql-audit/scripts/`）。
+
+```bash
+# 自检：期望前两条抛错，后两条放行
+node --input-type=module -e '
+const {default: p} = await import("file:///D:/GitHub.com/sql-audit/hooks/opencode/sql-audit.ts");
+const h = await p.server(); const before = h["tool.execute.before"];
+for (const cmd of ["psql -c \"DELETE FROM t\"", "psql -c \"UPDATE t SET a=1 WHERE id=1\"", "ls -la"]) {
+  try { await before({tool:"bash"}, {args:{command:cmd}}); console.log("ALLOW", cmd); }
+  catch (e) { console.log("THROW", cmd, "->", String(e.message).split("\n")[0]); }
+}'
+```
+
+插件带一个「严格超集」的廉价前置过滤（无 SQL 关键字、无客户端/解释器名、无 `.sql` 引用就不启动 Python），只是省下每次 ~0.3s 的解释器启动开销，判断仍然只在钩子里做；设了 `SQL_AUDIT_EXEC_PATTERNS` 就跳过前置过滤、每条命令都交给审计器。
+
+具体到某个 harness 的配置文件字段名、事件名、超时单位，以该 harness 当前版本的文档为准——钩子协议在变，本仓库只预置**已核对过**的写法（Hermes 读源码、Codex 读官方文档、OpenCode 照本机 `rtk.ts` 的既有写法并实测通过），其余不猜。
 
 ## 没有钩子的环境：明确降级
 

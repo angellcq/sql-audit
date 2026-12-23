@@ -575,6 +575,93 @@ class HookStdinTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0)
         self.assertEqual(proc.stdout.strip(), "")
 
+    # -- hermes dialect: block / approve, never a silent pass for WARN --------
+
+    def test_hermes_format_blocked_uses_action_block(self):
+        cmd = 'sqlcmd -S s -Q "SELECT * FROM t WHERE dayidx = \'2026-12-22\'"'
+        rc, out = self._run(self._payload(cmd), extra_args=["--format", "hermes"])
+        self.assertEqual(rc, 0)
+        data = json.loads(out)
+        self.assertEqual(data["action"], "block")
+        self.assertIn("BLOCKED", data["message"])
+        # Hermes rejects shapes it does not know; keep the read side narrow.
+        self.assertNotIn("hookSpecificOutput", data)
+        self.assertEqual(set(data), {"action", "message"})
+
+    def test_hermes_format_warn_escalates_to_approve(self):
+        # Hermes only blocks on action=block / exit 2; any other non-zero exit
+        # is reported and the call continues, so WARN must not be "allow".
+        cmd = 'psql -c "UPDATE t SET a = 1 WHERE dayidx = \'2026-12-22\'"'
+        rc, out = self._run(self._payload(cmd), extra_args=["--format", "hermes"])
+        self.assertEqual(rc, 0)
+        data = json.loads(out)
+        self.assertEqual(data["action"], "approve")
+        self.assertIn("WARN", data["message"])
+
+    def test_hermes_format_pass_is_silent_failure_open(self):
+        cmd = 'sqlcmd -S s -Q "SELECT a FROM t WHERE dayidx = \'2026-12-22\'"'
+        rc, out = self._run(self._payload(cmd), extra_args=["--format", "hermes"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.strip(), "")
+
+    def test_hermes_format_unparsed_execution_blocks(self):
+        cmd = "sqlcmd -S s -i does_not_exist_12345.sql"
+        rc, out = self._run(self._payload(cmd), extra_args=["--format", "hermes"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(out)["action"], "block")
+
+    def test_hermes_format_execute_code_payload_is_audited(self):
+        # Hermes execute_code sends `code`, not `command`; wrapping it as
+        # `python -c` reuses the driver-execute detection unchanged.
+        payload = {"hook_event_name": "PreToolUse", "tool_name": "execute_code",
+                   "tool_input": {"code": "import sqlite3\n"
+                                          "con = sqlite3.connect('x.db')\n"
+                                          "con.execute(\"DELETE FROM t\")\n"},
+                   "cwd": str(self.tmp)}
+        rc, out = self._run(payload, extra_args=["--format", "hermes"])
+        self.assertEqual(rc, 0)
+        data = json.loads(out)
+        self.assertEqual(data["action"], "block")
+        self.assertIn("EXEC-UNBOUNDED-WRITE", data["message"])
+
+    def test_hermes_format_execute_code_writing_sql_text_is_allowed(self):
+        # `code` that only writes a .sql file is the output path, not execution.
+        payload = {"hook_event_name": "PreToolUse", "tool_name": "execute_code",
+                   "tool_input": {"code": "open('q.sql', 'w').write(\"SELECT * FROM t\")\n"},
+                   "cwd": str(self.tmp)}
+        rc, out = self._run(payload, extra_args=["--format", "hermes"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.strip(), "")
+
+    # -- codex dialect: WARN must be deny (ask is not supported) --------------
+
+    def test_codex_format_warn_is_denied_with_note(self):
+        cmd = 'psql -c "UPDATE t SET a = 1 WHERE dayidx = \'2026-12-22\'"'
+        rc, out = self._run(self._payload(cmd), extra_args=["--format", "codex"])
+        self.assertEqual(rc, 0)
+        hs = json.loads(out)["hookSpecificOutput"]
+        self.assertEqual(hs["permissionDecision"], "deny")
+        self.assertIn("WARN", hs["permissionDecisionReason"])
+        self.assertIn("不支持 permissionDecision=ask", hs["permissionDecisionReason"])
+
+    def test_codex_format_blocked_is_denied(self):
+        cmd = 'sqlcmd -S s -Q "SELECT * FROM t WHERE dayidx = \'2026-12-22\'"'
+        rc, out = self._run(self._payload(cmd), extra_args=["--format", "codex"])
+        self.assertEqual(rc, 0)
+        hs = json.loads(out)["hookSpecificOutput"]
+        self.assertEqual(hs["hookEventName"], "PreToolUse")
+        self.assertEqual(hs["permissionDecision"], "deny")
+
+    def test_codex_format_pass_and_non_execution_are_silent(self):
+        payloads = [
+            self._payload('sqlcmd -S s -Q "SELECT a FROM t WHERE dayidx = \'2026-12-22\'"'),
+            self._payload("cat q.sql"),
+        ]
+        for payload in payloads:
+            proc = self._run_full(payload, ["--format", "codex"])
+            self.assertEqual(proc.returncode, 0)
+            self.assertEqual(proc.stdout.strip(), "")
+
 
 class EnsureAgentsTests(unittest.TestCase):
     def setUp(self):
