@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <rect width="128" height="128" rx="28" fill="#12324a"/>
+  <path d="M64 18 99 31v31c0 24-14 40-35 48-21-8-35-24-35-48V31l35-13Z" fill="#1f5f7a" stroke="#9fe3ff" stroke-width="4"/>
+  <path d="M64 34v64" stroke="#9fe3ff" stroke-width="4" opacity=".55"/>
+  <text x="64" y="77" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="29" font-weight="700" fill="#ffffff">SQL</text>
+</svg>

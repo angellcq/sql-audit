@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "SQL Audit Hook",
+    "description": "Runs sql-audit before DSH pwsh / bash commands, blocking high-risk SQL and asking for confirmation on warnings.",
+    "detail": "Forwards command text and working directory to the existing sql_guard_hook.py without duplicating audit rules. Interception relies on DSH's tools/pre-execute hook."
+  }
+}

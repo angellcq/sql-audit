@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "SQL 审计钩子",
+    "description": "在 DSH 执行 pwsh / bash 命令前调用 sql-audit，阻断高风险 SQL，并对警告请求确认。",
+    "detail": "仅转发命令文本与工作目录给现有 sql_guard_hook.py，不复制审计规则。拦截依赖 DSH 的 tools/pre-execute 钩子。"
+  }
+}

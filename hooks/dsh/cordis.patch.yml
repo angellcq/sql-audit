@@ -1,0 +1,4 @@
+# sql-audit DSH hook: host-only bundle (no client half).
+- insert:
+    - id: sql-audit-dsh
+      name: '@local/sql-audit-dsh'
