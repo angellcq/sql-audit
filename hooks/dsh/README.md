@@ -28,9 +28,10 @@ D:\GitHub.com\sql-audit\hooks\dsh
 在 Plugins 里启用它或重启 DSH。
 
 依赖：DSH 宿主进程的 PATH 上有 Python 3（或设置 `SQL_AUDIT_PYTHON`）。
-默认使用本仓库的 `scripts/sql_guard_hook.py`；如果只复制了这个
-`hooks/dsh` 目录，则回退查找常规的全局 skill 位置，也可用
-`SQL_AUDIT_HOOK` 直接指定。
+默认使用**已部署的全局技能副本**
+`%LOCALAPPDATA%\hermes\skills\sql-audit\scripts\sql_guard_hook.py`，让 DSH 与
+Hermes 用同一份规则、同一份脚本；只有该副本不存在时才回退到本仓库的
+`scripts/sql_guard_hook.py`，也可用 `SQL_AUDIT_HOOK` 直接指定。
 
 ## 可选配置
 
@@ -44,10 +45,13 @@ D:\GitHub.com\sql-audit\hooks\dsh
 | `SQL_AUDIT_ALLOW_UNPARSED=1` | 沿用原 SQL 审计技能的开关：静态提取不出 SQL 时允许继续。 |
 | `SQL_AUDIT_EXEC_PATTERNS` | 沿用原 SQL 审计技能的执行特征追加规则（`:` 分隔的正则）。 |
 
-`SQL_AUDIT_HOOK` 的查找顺序是：显式设置 → 本仓库的
-`scripts/sql_guard_hook.py` → `%LOCALAPPDATA%\hermes\skills\sql-audit\scripts`
-→ `~/.hermes`、`~/.claude`、`~/.dsh` 下的同名技能位置。
-安装是 `link:` 到本目录，所以仓库内这份 bundle 会用仓库自己的 guard。
+`SQL_AUDIT_HOOK` 的查找顺序是：显式设置 →
+`%LOCALAPPDATA%\hermes\skills\sql-audit\scripts\sql_guard_hook.py`（全局部署
+副本，DSH 与 Hermes 共用）→ 本仓库的 `scripts/sql_guard_hook.py` →
+`~/.hermes`、`~/.claude`、`~/.dsh` 下的同名技能位置。<br>
+代价：仓库里改 `scripts/*.py` **不会**再自动被 DSH 采用，升级技能时要同步
+到全局副本（复制 `scripts/` 下的三个 `.py`）；两处不一致时以先命中的全局
+副本为准。插件本身仍是 `link:` 到本目录，改本文件即时生效，改脚本不是。
 
 ## 决策语义
 

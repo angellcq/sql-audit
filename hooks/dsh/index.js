@@ -45,14 +45,17 @@ function localHermesDir(env) {
 }
 
 /**
- * Where to find the existing guard script. The repository-relative path is
- * first after SQL_AUDIT_HOOK, so the in-repo bundle always uses its own skill.
+ * Where to find the guard script. The deployed global skill copy comes first
+ * after SQL_AUDIT_HOOK so DSH and Hermes audit with one shared set of rules;
+ * the repository-relative path stays as a fallback so a standalone checkout
+ * still works. Copying scripts/*.py into the deployed copy is part of a skill
+ * upgrade, because edits in the repository no longer take effect by themselves.
  */
 export function hookPathCandidates(env = process.env) {
   const candidates = []
   if (env.SQL_AUDIT_HOOK) candidates.push(env.SQL_AUDIT_HOOK)
-  candidates.push(fileURLToPath(new URL('../../scripts/sql_guard_hook.py', import.meta.url)))
   candidates.push(join(localHermesDir(env), 'skills', 'sql-audit', 'scripts', 'sql_guard_hook.py'))
+  candidates.push(fileURLToPath(new URL('../../scripts/sql_guard_hook.py', import.meta.url)))
   candidates.push(join(homedir(), '.hermes', 'skills', 'sql-audit', 'scripts', 'sql_guard_hook.py'))
   candidates.push(join(homedir(), '.claude', 'skills', 'sql-audit', 'scripts', 'sql_guard_hook.py'))
   candidates.push(join(homedir(), '.dsh', 'skills', 'sql-audit', 'scripts', 'sql_guard_hook.py'))
