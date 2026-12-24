@@ -1,6 +1,6 @@
 ---
 name: sql-audit
-description: Use when 执行/输出/审查/优化 SQL 前：先识别意图再全类语句审计。
+description: Use when 在 SQL/数据库操作被执行或交付之前（查询取数、写操作、DDL/DCL、存储过程与脚本调用、或仅输出脚本）：先识别意图再全类语句审计。
 version: 0.3.0
 ---
 
