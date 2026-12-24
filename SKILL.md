@@ -1,7 +1,7 @@
 ---
 name: sql-audit
 description: Use when 执行/输出/审查/优化 SQL 前：先识别意图再全类语句审计。
-version: 0.2.0
+version: 0.3.0
 ---
 
 # SQL 执行前审计（sql-audit）
@@ -37,6 +37,24 @@ version: 0.2.0
 2. **禁止笛卡尔积**：所有 JOIN 必须有 `ON`/`USING`，禁止 `CROSS JOIN`、无连接条件的逗号 FROM。
 3. 不要照抄特定数据库专属 hint（如 Oracle `/*+ materialize */`）；如目标库方言有 CTE 物化/内联差异，用注释写明，并说明小批量分次执行也能达到同样效果。
 4. 写操作脚本（UPDATE/DELETE/INSERT/DDL/DCL）必须注明：预计影响行数、事务边界（BEGIN/COMMIT/ROLLBACK）、备份与回滚方案；无 WHERE 的 UPDATE/DELETE 属于高风险，必须显式提示。
+
+## 执行计划与预检（execute 路径前置）
+
+`execute` 路径在动手取数前先产出**结构化拆解计划**（模板：`templates/execution-plan.md`），按计划逐批执行、取回本机合并；`output` 意图不需要计划。
+
+- 计划里每批 SQL 一个条目：`batch_id` / `sql_file` / `out_file` / `table` / `select_cols` / `filter` / `batch_key` / `coverage`（写清开闭区间，批次间不重叠、合并后覆盖整个需求区间）/ `row_cap` / `audit` / `precheck` / `rows_fetched`。每批 SQL 必须先落盘为 `.sql` 文件，不能内联进命令。
+- **每批 SQL 单独跑 `audit_sql.py --intent execute --json`，把 `verdict`、退出码、命中规则号写进该批 `audit` 字段**；任一批缺 `audit` 或 `exit_code = 2` → 计划整体不得执行。改过 SQL 的批次 `audit` 作废，重审后再执行。
+- 写操作、DDL、DCL 不进入计划（仍交使用人员决定）。
+
+**预检分两层，别混成“已预检”**：
+
+| 层 | 做什么 | 方式 | 授权 |
+|---|---|---|---|
+| a 静检（必做） | 现在这套静态审计，结果写进 `audit` | `audit_sql.py`，不连库 | 无需 |
+| b 只读连库预检（可选） | 每批先 `EXPLAIN` 看索引/分区是否命中，再同条件 `COUNT(*)` 与 `row_cap` 比较；结果三态 `not_run` / `ok` / `needs_split` | 不新增脚本，由执行者用只读账号跑 `EXPLAIN` + `COUNT(*)`（不出数、不写） | 需使用人员明确授权 |
+
+- `precheck.db_readonly = not_run` **不等于通过**（与 `approval_scope=static-redlines-only` 一致）：使用者要求「完全不联库」时留 `not_run` 并如实记录，不得口头当已预检；`needs_split`（全表扫或超过 `row_cap`）则缩小范围/提高拆批粒度后重出该批 SQL 并重新审计。
+- 执行后回填每批 `rows_fetched`，按计划 `merge` 节在本机合并核对：`merge_key`；`additivity`（`COUNT(DISTINCT)`/中位数/比率等不可加指标必须回明细层重算，禁止跨批相加）；`reconcile`（各批 `rows_fetched` 之和 = 同条件全量 `COUNT(*)`，不一致先查覆盖缺口/重叠与查询截断）。
 
 ## 审计脚本
 
@@ -136,6 +154,8 @@ python scripts/audit_sql.py --file report.sql --intent output --header-out repor
 
 审计器本身只读，**不修改被审计的原文件**；`--header-out` 指向输入文件会被拒绝（退出码 3）。声明里不放行号（行号随编辑漂移），只放规则号与重审命令，拿到脚本的人可原样复现审计；`--json` 时声明以 `header` 数组返回，便于交付流程自动拼接。
 
+**`--header-out` 会改编码，交付前先想清楚**：副本统一按 UTF-8（无 BOM）写出，换行跟随运行平台默认（Windows 为 CRLF，Linux/macOS 为 LF）。源文件是 GBK/GB18030 且含中文字面量（`WHERE name = '张三'`）时，接收方按本地编码打开会乱码，部分客户端把坏字节替换成 `?` 继续执行——查不到数据却不报错。面向本地编码环境交付时，优先只用 `--emit-header` 把声明打印出来（原文件不动、编码不变）；确实要给带声明的文件，先确认接收方按 UTF-8 读取。
+
 ## 自动识别“是否为执行 SQL 的操作”
 
 `scripts/sql_guard_hook.py` 是执行前门禁，可挂到 Agent 的 PreToolUse 钩子（`hooks/claude_code_hooks.json` 为 Claude Code 示例）：
@@ -156,7 +176,9 @@ python scripts/audit_sql.py --file report.sql --intent output --header-out repor
   | `exit-code` | stdout 空、原因走 stderr | 退出码 1 | 只能看退出码的适配层（如 OpenCode 插件） |
 
 - `hooks/claude_code_hooks.json` 是 Claude Code 的就绪配置：替换 `C:/path/to/sql-audit` 为技能实际目录后合并进项目的 `.claude/settings.json`。注意它的 `matcher` 是 `"Bash"`，**只覆盖 Bash 工具里的命令**；执行若发生在别的工具（MCP 数据库服务器、其他 Agent 的执行工具）不会触发。Hermes / Codex / OpenCode 的就绪写法、装完必须做的验证（Codex 的 `/hooks` 信任、Hermes 的 `hooks test` + 真命令实测）见 `hooks/README.md`；OpenCode 插件在 `hooks/opencode/sql-audit.ts`。
-- 具体某家 harness 的配置文件字段以该产品当前文档为准；本技能只预置已核对过的写法，其余不猜——**未验证的钩子等于没有钩子**，只是看起来接上了。
+- **门禁对 heredoc/echo 写文件本身不拦截，真正触发拦截的是命令文本或目标脚本里出现「解释器 + 数据库驱动特征 + 执行调用」**：实测 `cat > x.py <<'EOF' … SELECT * FROM t … EOF`、`cat > x.sql …` 均放行；但命令里（含 heredoc 内部按行切分后的某一行）出现 `python -c "…sqlite3…execute('SELECT * FROM t')…"` 这类文本就会被当执行审计并 BLOCKED；**驱动名单独出现就足够**——命令里带 `import dmPython`（没有任何 `.execute(`）也会被拦成「识别到 SQL 执行但无法静态提取 SQL 文本」。同理，运行 `python scripts/audit_sql.py --sql ...` 时钩子会读取审计器源码，因源码自身含驱动与 `execute` 字样而误拦（相对路径找不到该文件时反而不触发）。写含驱动执行示例的探针脚本改用 `write_file` 工具（不在钩子 `matcher` 覆盖内），再用 `python <探针绝对路径>` 运行——不要把探针正文直接塞进 `terminal` 的 heredoc/`-c`。
+- **命令包装盲区（未修复前按未拦截对待）**：`parse_segment_program` 只剥 `sudo`/`env` 等前缀，不识别 `rtk` 包装——`rtk psql -c "SELECT * FROM t"` 会放行（RTK 会把 `psql` 改写为 `rtk psql`）；`sh -c "psql ..."`/`bash -c "psql ..."` 中紧贴引号的 `psql` 也匹配不到 `SQL_CLIENT_RE` 的边界字符集。与改写类钩子共存时先确认命令到达门禁前是否已被改写：Hermes shell hook 作为 first-party observer 先于插件钩子看到原始命令；OpenCode 目录插件同在 `execute.before` 上按加载顺序原地改 `command`，`rtk.ts` 先加载就会把 `psql` 改掉再交给 `sql-audit.ts`。
+- 具体某家 harness 的配置文件字段以该产品当前文档为准；本技能只预置已核对过的写法，其余不猜——**未验证的钩子等于没有钩子**，只是看起来接上了。Hermes / OpenCode / Codex 的可复现部署与验收步骤（含免 TTY 授权、免重启生效、`opencode plugin list` 不列目录插件这类验收陷阱）见 `references/harness-hooks.md` 的「部署与验收」节。
 - **接非 Claude Code 的 harness 前先读 `references/harness-hooks.md`**：四家（Claude Code / Codex / OpenCode / Hermes）的载体、阻塞语义、静默失效点，以及「WARN 不能统一按 ask 处理」的方言映射——Codex 不支持 `ask`，会标记钩子失败后继续执行，等于净放行；它的非 managed 钩子还必须先 `/hooks` 信任，否则被跳过。挂不上时的 L0–L4 降级阶梯也在该文件。
 
 **没有钩子的环境必须明确降级，不能假装已拦截。** harness 不支持外部命令钩子时，既没有自动拦截也没有告警：每次执行前手动跑 `scripts/audit_sql.py --file <sql> --intent execute` 并把输出贴出来，交付时用 `--emit-header` 把结论写进脚本头。没有 hook 就等于控制点在人，不能声称“已拦截”。
@@ -216,6 +238,7 @@ ZIP 只打包技能目录本身，禁止把任何工作区的 `AGENTS.md` / `CLA
 sql-audit/
 ├── SKILL.md
 ├── README.md
+├── PROMPT.md                    # 发布用提示词模板（仓库根；技能运行时不需要）
 ├── scripts/
 │   ├── audit_sql.py
 │   ├── sql_guard_hook.py
@@ -223,10 +246,25 @@ sql-audit/
 ├── hooks/
 │   ├── README.md
 │   ├── claude_code_hooks.json
+│   ├── dsh/                     # DeepSeek Harness 插件（index.js + cordis.patch.yml + locale/ + icon.svg）
 │   └── opencode/
 │       └── sql-audit.ts
+├── templates/
+│   └── execution-plan.md        # execute 路径拆解计划模板（批次审计字段 + 预检两层 + 合并节）
 ├── references/
 │   └── harness-hooks.md
 └── tests/
     └── test_audit.py
 ```
+
+**这份技能有两个副本**：git 仓库（源码，本机 `D:\GitHub.com\sql-audit`）与 `%LOCALAPPDATA%\hermes\skills\sql-audit\`（Hermes 真正加载的部署副本）。只改部署副本会被下一次同步覆盖，只改仓库则 Hermes 里跑的仍是旧版：**改仓库 → 拷到部署副本（含 `references/`、`hooks/opencode/` 等子目录）→ 逐个 `cmp -s` 比对 → 在部署副本里跑 `python -m unittest discover -s tests`**，再用 `skill_view` 确认 `readiness_status: available`。新增文件必须同时补进上面的目录树——树里漏一项，照它打包就会少文件。
+
+## 发布物料
+
+`PROMPT.md`（仓库根，技能运行时不读取）是给**没装技能、没挂钩子**的使用者复制粘贴的提示词，分四版：极简（一段话，贴对话开局）、标准（意图判定 + 红线清单 + 两条路径做法 + 交付格式 + 纪律，可放进系统提示词/AGENTS.md）、带脚本（让 AI 实跑 `audit_sql.py` 并贴退出码）、English。写模板的硬约束：
+
+1. 引用的规则号必须从 `scripts/audit_sql.py` grep 核对（`SAME-TABLE-MULTI-REF-OUTPUT`、`EXEC-UNBOUNDED-WRITE`、`CARTESIAN`、`SELECT-STAR` 等），不要凭记忆写——错误的规则号接收方无法复现，等于把模板写成谣言。
+2. 命令示例必须先实跑，把真实退出码和真实声明头写进模板：output 路径的通过是 `OUTPUT_PASS [无命中]`，不是 `PASS`；`DELETE FROM t --intent execute` 是 BLOCKED/退出码 2。
+3. 模板开头必须写明它属于 L4 声明层、不构成拦截，并给出 L0/L1/钩子的替代路径——否则收到模板的人会以为已经受保护。
+
+市场填表：`description` 一行 ≤60 字符、以 `Use when …` 起头；GitHub About ≤350 字符；topics 覆盖 harness 名（claude-code / codex-cli / opencode / hermes-agent / dsh）与 data-safety；发布前确认仓库有 LICENSE，且 `SKILL.md` frontmatter 的 `version` 与 README 变更记录同步。

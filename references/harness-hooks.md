@@ -31,9 +31,85 @@ Codex 的关键坑：`permissionDecision:"ask"`、`continue:false`、`stopReason
 3. 装完立刻做一次**真拦截验证**：造一条无 WHERE 的 `DELETE`，走 harness 自己的执行路径，确认被挡（Codex 还要确认 `/hooks` 里已信任）。没验证过不得声称已拦截——「配置文件写了」不等于「拦得住」。
 4. 把覆盖范围和逃逸路径一起写进交付说明。
 
+## 部署与验收：可复现步骤
+
+### Hermes Agent（shell hook，本机实测）
+
+1. 解释器用**稳定路径**：`<HERMES_HOME>/tools/python-*/python.exe` 或系统 python；**不要用 `installs/<hash>/.../venv/Scripts/python.exe`** —— hash 随 `hermes update` 变，配置会静默失效。
+2. 写 `config.yaml` 的 `hooks:` 段：改前备份，改后用 `yaml.safe_load` 对比顶层键，确认只新增 `hooks`。`matcher` 是**整串正则**，`"terminal|execute_code"` 才能同时覆盖两条工具；只写 `terminal` 会漏掉 `execute_code`。
+3. 授权：未授权时 `hermes hooks doctor` 报 `not allowlisted — hook will NOT fire at runtime`。免 TTY 授权直接调它的 API（写出的条目与 TTY 授权同形，含 `script_mtime_at_approval`）：
+
+   ```python
+   import sys; sys.path.insert(0, "<HERMES_HOME>/hermes-agent")
+   from agent.shell_hooks.consent import record_approval
+   record_approval("pre_tool_call", cfg["hooks"]["pre_tool_call"][0]["command"])  # 字符串必须与 config 完全一致
+   ```
+
+   `hermes hooks` 子命令没有 `--accept-hooks`；那个 flag 属于 agent 运行/会话解析器（等价 `HERMES_ACCEPT_HOOKS=1` 或 `hooks_auto_accept: true`）。
+4. **授权后不用重启**：网关约每 30 秒同步一次 allowlist，日志出现 `agent.shell_hooks.registry: shell hook registered` 即生效；`hermes hooks revoke` 同样约 30 秒内失效。
+5. 验收必须走真命令（`doctor` 的空 stdin 快速验证只报 `observer-only`，证明不了拦截）：
+   - `psql -c "SELECT * FROM t"` → 工具调用被拦，工具结果就是审计结论；
+   - `psql -c "SELECT id FROM t"`（WARN）→ 走 `approval.gate`，日志 `Approval prompt handed to gateway notifier`，桌面弹审批；
+   - `ls` / `git log` → 正常放行。
+6. 成本与语义：整次钩子约 0.3–0.4 s。`action:"approve"` 在**无人值守上下文（cron 等）失败关闭**——返回 `BLOCKED: … no interactive user or gateway is present to approve it`，既不静默放行也不干等；`rule_key` 为空时按「工具名 + 审计结论 sha256[:12]」记账，用户点「always」只覆盖那条结论文本（含行号，基本等效一次），不会把 `terminal` 全部免审。
+
+### OpenCode（插件，本机实测）
+
+1. 拷 `hooks/opencode/sql-audit.ts` 到 `~/.config/opencode/plugins/`。
+2. **别用 `opencode plugin list` 验收**：它只列 `opencode.json(c)` 里的包插件；目录里的 `.ts` 插件照样加载，但该命令显示 `No plugins found`。
+3. 真正的验收两点：
+   - 加载：`grep "loading plugin" <log>/opencode.log`（log 目录用 `opencode debug paths` 查），应出现该插件文件路径；插件目录有 file watcher，改文件会重载，不必重启服务。
+   - 行为：把插件复制成 `.mjs`，用假 ctx 捕获 `execute.before` 处理器后逐例调用，无需模型、不烧 token：
+
+     ```js
+     const hooks = []
+     await mod.default.setup({ tool: { hook: async (n, fn) => hooks.push([n, fn]) } })
+     const h = hooks.find(([n]) => n === "execute.before")[1]
+     await h({ tool: "bash", input: { command: 'psql -c "SELECT * FROM t"' } })  // 期望 throw
+     ```
+
+     断言：BLOCKED/WARN 抛错、带 `WHERE` 的查询通过、`ls` 通过。**不设 `SQL_AUDIT_HOOK` 跑**，顺带验证插件自己找到了 hook 脚本（sidecar → `HERMES_HOME/skills/sql-audit/scripts/` → `~/.claude/…` → `~/.config/opencode/skills/…`）。
+4. 回滚：删掉该 `.ts` 即恢复。
+
+### Codex CLI
+
+写完 `~/.codex/hooks.json` 钩子仍**不生效**，直到在 codex 里 `/hooks` 手动信任（按命令哈希记账，改命令即重新待审）。这是交互动作，交给使用者做；文件写完只能算「待审」。
+
+### 通用坑
+
+- 纯 heredoc/`echo` 写含 SQL 的文件**不会**触发门禁（`cat > x.py`/`x.sql`/`x.txt` 实测放行）；触发的是命令文本或目标脚本中出现「解释器 + 驱动特征（如 `sqlite3`）+ 执行调用（如 `.execute(`）」，heredoc 内某一行自带这种组合也会中。写这类探针用 `write_file` 落盘后再执行脚本，别把探针正文塞进 `terminal` 内联命令。
+- 不要直接用内联 `python -c` 调审计器函数做探针——探针代码里的驱动调用字符串本身就会先被门禁拦下。
+- 审计器自扫误报：`python <绝对路径>/audit_sql.py --sql ...` 会让解释器分支读取审计器源码并命中驱动+`execute` 特征。手动跑 `audit_sql.py` 若报「解释器通过数据库驱动执行 SQL」，先看 `reasons` 里的来源路径是不是审计器自己。
+
+### 门禁误判/绕过自查探针
+
+排查「该拦没拦 / 不该拦拦了」时，用 `write_file` 在 scratch 目录写一个探针脚本（文件名不要带 `.sql`），再执行 `python <探针绝对路径>`，直接看判定标志、原因与提取到的片段，比只看退出码更快定位分支：
+
+```python
+import sys
+sys.path.insert(0, r"<SKILL_DIR>/scripts")
+import sql_guard_hook as h
+
+cwd = r"<要模拟的工作目录>"
+for cmd in sys.argv[1:] or [
+    'psql -c "SELECT * FROM t"',
+    'rtk psql -c "SELECT * FROM t"',
+    'sh -c "psql -c \'SELECT * FROM t\'"',
+]:
+    is_exec, reasons, frags = h.detect_sql_execution(cmd, cwd)
+    print("is_exec=", is_exec, "|", cmd)
+    if is_exec:
+        print("  reasons:", reasons)
+        print("  frags:", [f[:60] for f in frags])
+```
+
+也可以对 CLI 用 `python <SKILL_DIR>/scripts/sql_guard_hook.py --command "<命令>" --format exit-code` 核对退出码；注意探针 cwd 会影响脚本相对路径与 `.sql` 文件是否被读盘，测脚本参数时显式传 `--cwd` 或固定 cwd。
+
 ## 逃逸路径（交付说明里必须写明）
 
 - MCP 数据库工具：matcher 不含它就不触发；各家工具名形状不同（`mcp__server__tool`）。
+- 包装器/壳包装改写：`rtk psql ...` 及 `sh -c "psql ..."`、`bash -c "psql ..."` 在修复前会漏过程序名/客户端边界识别。
+- OpenCode 上与改写类插件共存：`rtk.ts` 与 `sql-audit.ts` 都挂 `execute.before` 并原地改 `command`，日志中 `rtk.ts` 先加载则 `psql` 先被改成 `rtk psql` 再进入审计，门禁形同虚设。验收 OpenCode 钩子不能只用 `.mjs` 假 ctx 单测 `sql-audit.ts`，必须在真实 OpenCode 会话里跑一条 `psql -c "SELECT * FROM t"` 验证端到端拦截（Hermes 无此顺序问题，shell hook 先于插件改写执行）。
 - GUI SQL 客户端（DBeaver/Navicat/SSMS/PL/SQL Developer）、cron、别的机器、库内定时任务：没有任何 agent 事件。
 - 子代理/子会话：Hermes 未实测；Codex 的子代理用父 session id，钩子仍生效。
 

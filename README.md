@@ -15,6 +15,7 @@
 ├── scripts/
 ├── hooks/
 ├── references/
+├── templates/
 └── tests/
 ```
 
@@ -51,6 +52,10 @@ python scripts/sql_guard_hook.py --command "<即将执行的命令>" --cwd <工�
 ```
 
 完整拦截强度分级（L0 只读账号 / L1 安全执行器 / L2 交付声明 / L3 CI 扫描 / L4 声明层）见 `SKILL.md` 同名章节与 `references/harness-hooks.md`。
+
+## 提示词模板
+
+不安装技能、也不挂钩子时，把 [`PROMPT.md`](PROMPT.md) 里的模板贴给任意 AI（极简版 / 标准版 / 带脚本版 / 英文版），即可按同一套纪律审计 SQL。模板属于声明层（L4），提高"AI 会先审计"的概率，不构成拦截。
 
 ## 两种路径
 
@@ -125,7 +130,15 @@ python -m unittest discover -s tests -v
 
 ## 变更记录
 
-**v0.2.0**（当前）
+**v0.3.0**（当前）
+
+- 新增 `templates/execution-plan.md`：`execute` 路径的**结构化拆解计划**模板——每批 SQL 的 `audit`（verdict/退出码/规则号）、`precheck`、`coverage`/`row_cap`、`rows_fetched`、合并节（`merge_key`/`additivity`/`reconcile`）。
+- `SKILL.md` 新增「执行计划与预检（execute 路径前置）」：先出计划、每批单独审计后才逐批执行；预检拆成 **a 静检（`audit_sql.py`，不连库，必做）** 与 **b 只读连库预检（`EXPLAIN` + `COUNT(*)`，需授权、可省，三态 `not_run`/`ok`/`needs_split`）**，`not_run` 不等于通过。
+- 无代码改动：`audit_sql.py` / `sql_guard_hook.py` / 测试未动。
+- 新增 `PROMPT.md`（发布用提示词模板：极简版 / 标准版 / 带脚本版 / 英文版），`README.md` 增「提示词模板」节并链接该文件。
+- 文档补实测条款：`--header-out` 写 UTF-8 副本会改编码、heredoc/驱动名误拦与 `rtk` 包装盲区（`SKILL.md`），以及 Hermes/OpenCode/Codex 的部署与验收步骤（`references/harness-hooks.md` 新增「部署与验收」节）。
+
+**v0.2.0**
 
 - 钩子方言从 3 种扩到 5 种：新增 `hermes`（WARN → `approve` 转人工审批）与 `codex`（WARN → `deny`，因为 Codex 不支持 `ask`）；Hermes 的 `execute_code` 载荷（程序在 `code` 字段）现在也会被审计。
 - 新增 OpenCode 插件 `hooks/opencode/sql-audit.ts`：薄壳调用 `--command` 模式，BLOCKED/WARN 一律抛错（OpenCode 没有确认档）。
