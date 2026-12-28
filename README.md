@@ -89,11 +89,22 @@ python scripts/audit_sql.py --file report.sql --intent output --emit-header
 
 # 或生成一份带声明的副本（原文件不动）
 python scripts/audit_sql.py --file report.sql --intent output --header-out report.audited.sql
+
+# 存量 WARN 白名单（每行 RULE 或 RULE:table1,table2；不指定时自动读 cwd 的 .sql-audit-whitelist）
+python scripts/audit_sql.py --file report.sql --intent output --whitelist .sql-audit-whitelist
+
+# 校验交付脚本顶部声明的正文 sha256（一致 0 / 不一致或缺失 2）
+python scripts/audit_sql.py --file report.audited.sql --verify-header
+
+# 审计结果追加留档为 JSONL（一行一次，含时间、退出码、正文 sha256）
+python scripts/audit_sql.py --file report.sql --intent output --write-evidence audit-evidence.jsonl
 ```
 
 退出码：`0` PASS，`1` WARN（需人工确认），`2` BLOCKED（不得执行），`3` 用法/读取错误。
 
-output 路径的 `0` 打印为 `OUTPUT_PASS`：只代表脚本输出规则通过，**不代表可执行**；脚本要执行必须先改走 `--intent execute` 重新审计。`--json` 额外给出 `verdict_label`、`execution_approved`、`requires_execute_audit`、`approval_scope`（恒为 `static-redlines-only`，不含行数/锁/权限/时长）。
+output 路径的 `0` 打印为 `OUTPUT_PASS`：只代表脚本输出规则通过，**不代表可执行**；脚本要执行必须先改走 `--intent execute` 重新审计。`--json` 额外给出 `verdict_label`、`execution_approved`、`requires_execute_audit`、`approval_scope`（恒为 `static-redlines-only`，不含行数/锁/权限/时长），以及 `auditor_version`、`body_sha256`、`suppressed`（白名单豁免的存量 WARN）。
+
+白名单只豁免 WARN，BLOCKED 红线不可豁免；`RULE:table` 需该条 WARN 涉及的表全部在列表内。声明里的正文 sha256 只覆盖正文（不含声明头），改动 SQL 后 `--verify-header` 返回 `MISMATCH`（退出码 2）。
 
 ## 审计范围
 
@@ -130,7 +141,14 @@ python -m unittest discover -s tests -v
 
 ## 变更记录
 
-**v0.3.0**（当前）
+**v0.4.0**（当前）
+
+- 声明头新增正文指纹与自校验：`--emit-header` / `--header-out` 输出 `-- 审计器：sql-audit 0.4.0`、`-- 正文 sha256: <hex>`（按去掉声明头后的正文计算；BOM/换行/首尾空行归一）和 `-- 声明校验：… --verify-header`；新增 `--verify-header`（`--file` 专用）：一致返回 0，正文被改或声明缺失/无 sha256 返回 2（视为未审）。哈希只能发现改动，声明仍可被删除或伪造，不改变 L2 定位。
+- 新增存量 WARN 白名单：`--whitelist <文件>`，未指定时自动读取当前目录 `.sql-audit-whitelist`；每行 `RULE`（整条规则）或 `RULE:table1,table2`（该条 WARN 涉及的表全部命中才豁免，按表名最后一段、不区分大小写）。只豁免 WARN，BLOCKED 永不豁免（列出即忽略并提示）；被豁免项在文本「白名单已豁免」和 JSON `suppressed` 中可见，`verdict`/退出码按豁免后计算。带表名的规则现在会记 `tables` 字段（`SAME-TABLE-MULTI-REF(-OUTPUT)`、`MULTI-TABLE-JOIN(-OUTPUT)`、`MIXED-RAW-TABLE-JOIN`、`MULTI-DAY-*`、`NO-FILTER-SCAN`）。
+- 新增 `--write-evidence <jsonl>`：每次审计追加一行 JSON（`schema: sql-audit-evidence/1`、`timestamp`、`exit_code`、`body_sha256`、`file`/`input_mode`/`context`、`whitelist`、`auditor_version`、`verdict`、`findings`、`suppressed`）；写失败返回退出码 3。
+- `--json` 增加 `auditor_version`、`body_sha256`、`suppressed`；测试从 92 条增至 111 条，`SKILL.md` / `README.md` 同步。
+
+**v0.3.0**
 
 - 新增 `templates/execution-plan.md`：`execute` 路径的**结构化拆解计划**模板——每批 SQL 的 `audit`（verdict/退出码/规则号）、`precheck`、`coverage`/`row_cap`、`rows_fetched`、合并节（`merge_key`/`additivity`/`reconcile`）。
 - `SKILL.md` 新增「执行计划与预检（execute 路径前置）」：先出计划、每批单独审计后才逐批执行；预检拆成 **a 静检（`audit_sql.py`，不连库，必做）** 与 **b 只读连库预检（`EXPLAIN` + `COUNT(*)`，需授权、可省，三态 `not_run`/`ok`/`needs_split`）**，`not_run` 不等于通过。

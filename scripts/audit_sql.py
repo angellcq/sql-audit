@@ -6,12 +6,16 @@ Stdlib only. Exit codes: 0 PASS, 1 WARN, 2 BLOCKED, 3 usage/read error.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import sys
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable, Optional
+
+AUDITOR_VERSION = "0.4.0"
 
 
 # ---------------------------------------------------------------------------
@@ -27,6 +31,7 @@ class Finding:
     reason: str
     risk: str
     suggestions: list[str] = field(default_factory=list)
+    tables: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -37,6 +42,7 @@ class Finding:
             "reason": self.reason,
             "risk": self.risk,
             "suggestions": self.suggestions,
+            "tables": self.tables,
         }
 
 
@@ -48,6 +54,7 @@ class AuditResult:
     statement_types: list[dict[str, Any]]
     findings: list[Finding]
     notes: list[str]
+    suppressed: list[Finding] = field(default_factory=list)
 
     @property
     def verdict(self) -> str:
@@ -84,6 +91,7 @@ class AuditResult:
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "auditor_version": AUDITOR_VERSION,
             "verdict": self.verdict,
             "verdict_label": self.verdict_label,
             "intent": self.intent,
@@ -94,6 +102,7 @@ class AuditResult:
             "approval_scope": "static-redlines-only",
             "statement_types": self.statement_types,
             "findings": [f.to_dict() for f in self.findings],
+            "suppressed": [f.to_dict() for f in self.suppressed],
             "notes": self.notes,
         }
 
@@ -678,7 +687,8 @@ def _audit_single_statement(
     masked = stmt_masked
     depths = compute_depths(masked)
 
-    def add(level: str, rule: str, pos: int, reason: str, risk: str, suggestions: list[str]) -> None:
+    def add(level: str, rule: str, pos: int, reason: str, risk: str,
+            suggestions: list[str], tables: Optional[Iterable[str]] = None) -> None:
         findings.append(Finding(
             level=level,
             rule=rule,
@@ -687,6 +697,7 @@ def _audit_single_statement(
             reason=reason,
             risk=risk,
             suggestions=suggestions,
+            tables=sorted({t for t in tables}) if tables else [],
         ))
 
     cte_names, ctes, main_start = parse_ctes(masked)
@@ -814,7 +825,8 @@ def _audit_single_statement(
                 f"同一张原表在同一语句中被引用多次（{names}）：自连接/多日直连/多日 CTE 均属此类",
                 "数据库会对原表反复扫描并在库内做连接放大，执行时间与资源不可控",
                 ["拆成按日/按批的单表单次查询，小批量取回本机后用代码关联比较",
-                 "只做单日单表聚合后本机合并；不要改写为不同 CTE 继续在库内 JOIN"])
+                 "只做单日单表聚合后本机合并；不要改写为不同 CTE 继续在库内 JOIN"],
+                tables=dup_names)
         else:
             # output path: a repeated physical table is a script-level WARN no
             # matter how it is wrapped. WITH is a CTE, not a materialization
@@ -827,7 +839,8 @@ def _audit_single_statement(
                 "WITH 只是 CTE，不保证物化；目标库内联后可能对原表反复扫描并放大中间结果",
                 ["改为单次扫描 + 条件聚合（CASE WHEN 分列），库内只碰原表一次",
                  "或按日/按批分次查询，取回本机后用代码关联比较",
-                 "脚本级 WARN 不代表可执行；执行前必须按 execute 路径重新审计"])
+                 "脚本级 WARN 不代表可执行；执行前必须按 execute 路径重新审计"],
+                tables=dup_names)
 
     if len(distinct_all) >= 2 and not ctes:
         join_m = re.search(r"\bJOIN\b", masked, re.I)
@@ -838,13 +851,15 @@ def _audit_single_statement(
                     "单语句内直接 JOIN 多个物理表",
                     "多表连接可能触发大结果集与大扫描；若结果仅用于比对，库内连接风险更高",
                     ["确认连接键有索引且两侧都有过滤条件",
-                     "若仅是结果集关联，改为分表小批量取回本机代码关联"])
+                     "若仅是结果集关联，改为分表小批量取回本机代码关联"],
+                    tables=distinct_all)
             else:
                 add(level, "MULTI-TABLE-JOIN-OUTPUT", join_m.start(),
                     "输出脚本直接 JOIN 多个原表，未用 WITH ... AS 先过滤/聚合",
                     "原表可能被反复扫描或产生大中间结果",
                     ["先用 WITH ... AS 分别过滤/聚合，再按连接键 JOIN",
-                     "显式列名并确保每个 JOIN 带 ON"])
+                     "显式列名并确保每个 JOIN 带 ON"],
+                    tables=distinct_all)
 
     if len(distinct_all) >= 2 and ctes and main_refs:
         join_m = re.search(r"\bJOIN\b", masked, re.I)
@@ -852,7 +867,8 @@ def _audit_single_statement(
             add("WARN", "MIXED-RAW-TABLE-JOIN", join_m.start(),
                 "WITH 之后的主查询仍直接连接原表",
                 "主查询直接扫描原表会绕开 WITH 分步过滤，造成重复扫描",
-                ["把主查询直连的原表也放进 WITH 中先过滤/聚合再使用"])
+                ["把主查询直连的原表也放进 WITH 中先过滤/聚合再使用"],
+                tables={r["name"] for r in main_refs})
 
     # Multi-day IN/OR
     multiday = find_multiday_patterns(stmt_orig, masked)
@@ -862,13 +878,15 @@ def _audit_single_statement(
                 f"单条查询内包含多日过滤：{msg}",
                 "多日一次查询会扩大单次扫描/结果集，失败重试成本高，且无法隔离单日问题",
                 ["按日拆成多次小批量查询，取回本机后用代码比较/合并",
-                 "或先单日聚合，再逐日校验"])
+                 "或先单日聚合，再逐日校验"],
+                tables=distinct_all)
         else:
             add("WARN", "MULTI-DAY-OUTPUT", pos,
                 f"输出脚本单条语句处理多日：{msg}",
                 "若数据库无法有效分区裁剪，可能重复扫描或产生较大中间结果",
                 ["改为单次扫描 + CASE 条件聚合，库内只碰原表一次",
-                 "或按日分次查询、取回本机后比较（用 WITH 按日拆分再 JOIN 仍会命中同表多引用 WARN）"])
+                 "或按日分次查询、取回本机后比较（用 WITH 按日拆分再 JOIN 仍会命中同表多引用 WARN）"],
+                tables=distinct_all)
 
     # No filter scan (only for statements that read a physical table)
     if stmt_type == "SELECT" and all_refs:
@@ -877,7 +895,8 @@ def _audit_single_statement(
                 "查询未发现任何 WHERE 过滤条件，可能扫描全表",
                 "大表全表扫描耗时、占资源，且返回行数不可控",
                 ["补充日期/分区键/主键或选择性高的过滤条件",
-                 "先执行 COUNT/抽样确认行数，再小批量取数"])
+                 "先执行 COUNT/抽样确认行数，再小批量取数"],
+                tables=distinct_all)
 
     # Estimated row limit advisory note (not a finding)
     if is_execute and stmt_type == "SELECT":
@@ -950,11 +969,15 @@ def audit_sql(
     sql: str,
     intent: str = "execute",
     context: str | None = None,
+    whitelist: Optional[dict[str, Optional[set[str]]]] = None,
 ) -> AuditResult:
     """Audit SQL text.
 
     intent: 'execute' | 'output' | 'auto'. With 'auto', context text (user
     request or command) is classified; without context default is execute.
+    whitelist: parsed whitelist entries (see load_whitelist). Matching WARN
+    findings are moved to AuditResult.suppressed and do not affect the verdict;
+    BLOCKED findings are never whitelisted.
     """
     signals: list[str] = []
     if intent == "auto":
@@ -992,6 +1015,22 @@ def audit_sql(
     # stable sort by line then level (BLOCKED first)
     level_order = {"BLOCKED": 0, "WARN": 1}
     findings.sort(key=lambda f: (f.line, level_order.get(f.level, 2), f.rule))
+
+    suppressed: list[Finding] = []
+    if whitelist:
+        blocked_listed = sorted({f.rule for f in findings if f.level == "BLOCKED"} & set(whitelist))
+        for rule in blocked_listed:
+            notes.append(f"白名单不能豁免 BLOCKED 规则（已忽略）：{rule}")
+        kept: list[Finding] = []
+        for f in findings:
+            if is_whitelisted(f, whitelist):
+                suppressed.append(f)
+            else:
+                kept.append(f)
+        findings = kept
+        if suppressed:
+            notes.append(f"白名单已豁免 {len(suppressed)} 条存量 WARN（不计入判定）")
+
     if len(spans) > 1:
         notes.append(f"多语句脚本共 {len(spans)} 条，已逐条审计；任一 BLOCKED 则整体 BLOCKED")
 
@@ -1002,7 +1041,122 @@ def audit_sql(
         statement_types=stmt_infos,
         findings=findings,
         notes=notes,
+        suppressed=suppressed,
     )
+
+
+# ---------------------------------------------------------------------------
+# Banner, body hash, whitelist
+# ---------------------------------------------------------------------------
+
+BANNER_FIRST_PREFIX = "-- SQL-AUDIT:"
+BANNER_LAST_PREFIX = "-- 本声明由 sql-audit 生成"
+BANNER_HASH_RE = re.compile(r"^--\s*正文 sha256:\s*([0-9a-fA-F]{64})")
+
+
+def normalize_body(text: str) -> str:
+    """Canonical SQL body text used for the banner hash.
+
+    Only BOM, line endings and leading/trailing blank lines are normalized;
+    everything else (including trailing spaces, which may sit inside a string
+    literal) is hashed as written, so any edit to the SQL is detected.
+    """
+    text = text.lstrip("\ufeff")
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return text.strip("\n")
+
+
+def body_sha256(text: str) -> str:
+    return hashlib.sha256(normalize_body(text).encode("utf-8")).hexdigest()
+
+
+def split_banner(text: str) -> tuple[Optional[list[str]], str]:
+    """Split a leading sql-audit banner from the SQL body.
+
+    Returns (banner_lines, body). banner_lines is None when the text does not
+    start with a sql-audit banner. The hash covers the body only: the banner is
+    prepended to the file, so hashing the whole file would hash the hash.
+    """
+    raw = text[1:] if text.startswith("\ufeff") else text
+    if not raw.startswith(BANNER_FIRST_PREFIX):
+        return None, text
+    lines: list[str] = []
+    pos = 0
+    while pos < len(raw):
+        nl = raw.find("\n", pos)
+        if nl == -1:
+            line, next_pos = raw[pos:].rstrip("\r"), len(raw)
+        else:
+            line, next_pos = raw[pos:nl].rstrip("\r"), nl + 1
+        if not line.startswith("--"):
+            return None, text
+        lines.append(line)
+        if line.startswith(BANNER_LAST_PREFIX):
+            rest = raw[next_pos:]
+            if rest.startswith("\r\n"):
+                rest = rest[2:]
+            elif rest.startswith("\n"):
+                rest = rest[1:]
+            return lines, rest
+        pos = next_pos
+    return None, text
+
+
+def parse_banner_hash(banner_lines: list[str]) -> Optional[str]:
+    for line in banner_lines:
+        m = BANNER_HASH_RE.match(line)
+        if m:
+            return m.group(1).lower()
+    return None
+
+
+def load_whitelist(path: Path) -> dict[str, Optional[set[str]]]:
+    """Parse a whitelist file (one entry per line, '#' starts a comment):
+
+        RULE                    整条规则豁免（不区分表）
+        RULE:table1,table2      仅当该条 WARN 涉及的表都在列表内才豁免
+
+    Table names are matched case-insensitively against the name as written in
+    the SQL (last identifier part, same basis the auditor uses). Only WARN
+    findings can be whitelisted; BLOCKED red lines are never suppressed.
+    """
+    data = path.read_bytes()
+    for enc in ("utf-8-sig", "gb18030"):
+        try:
+            text = data.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    else:
+        raise ValueError(f"无法解码白名单文件: {path}")
+
+    entries: dict[str, Optional[set[str]]] = {}
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if ":" in line:
+            rule, _, tables = line.partition(":")
+            rule = rule.strip()
+            names = {t.strip().lower() for t in tables.split(",") if t.strip()}
+            if not rule or not names:
+                continue
+            if rule in entries and entries[rule] is None:
+                continue  # rule-wide entry already present
+            entries[rule] = (entries.get(rule) or set()) | names
+        else:
+            entries[line] = None
+    return entries
+
+
+def is_whitelisted(finding: Finding, whitelist: dict[str, Optional[set[str]]]) -> bool:
+    if finding.level != "WARN" or finding.rule not in whitelist:
+        return False
+    spec = whitelist[finding.rule]
+    if spec is None:
+        return True
+    tables = {t.lower() for t in finding.tables}
+    return bool(tables) and tables <= spec
 
 
 # ---------------------------------------------------------------------------
@@ -1031,6 +1185,11 @@ def render_text(result: AuditResult) -> str:
                 lines.append(f"   {s_idx}) {s}")
     else:
         lines.append("检查项：未命中任何红线")
+    if result.suppressed:
+        lines.append(f"白名单已豁免（不计入判定，共 {len(result.suppressed)} 条）：")
+        for f in result.suppressed:
+            tbl = f"（表：{', '.join(f.tables)}）" if f.tables else ""
+            lines.append(f"  - [WARN→豁免] {f.rule}（行 {f.line}）{tbl}")
     for n in result.notes:
         lines.append(f"提示：{n}")
     if result.intent == "output":
@@ -1052,13 +1211,17 @@ def render_text(result: AuditResult) -> str:
     return "\n".join(lines)
 
 
-def build_header(result: AuditResult, source: str | None = None, rules_max: int = 3) -> list[str]:
+def build_header(result: AuditResult, source: str | None = None, rules_max: int = 3,
+                 body_sha256: str | None = None) -> list[str]:
     """Build the pre-execution banner to be pasted at the top of a delivered script.
 
     The auditor never writes into the SQL it audits; this text is printed or
     written to a separate copy, and the delivery workflow prepends it. Line
     numbers are deliberately omitted (they shift as the script is edited) —
     rule ids and the re-audit command are enough to reproduce the finding.
+    When body_sha256 is given, the banner carries the hash of the SQL body
+    (banner excluded) and the --verify-header command that checks it, so an
+    edited script can no longer pass as audited.
     """
     label = result.verdict_label
     rules = []
@@ -1070,8 +1233,10 @@ def build_header(result: AuditResult, source: str | None = None, rules_max: int 
         shown += f" +{len(rules) - rules_max}"
     target = source if source else "<本文件>"
     reaudit = f"python scripts/audit_sql.py --file {target} --intent execute"
+    verify = f"python scripts/audit_sql.py --file {target} --verify-header"
 
     lines = [f"-- SQL-AUDIT: {label} [{shown}] 意图={result.intent}"]
+    lines.append(f"-- 审计器：sql-audit {AUDITOR_VERSION}")
     if result.execution_approved:
         lines.append("-- 放行范围：仅静态红线（数据量/锁/权限/运行时长未覆盖，仍须小批量分次执行）")
     elif result.verdict == "BLOCKED":
@@ -1083,6 +1248,9 @@ def build_header(result: AuditResult, source: str | None = None, rules_max: int 
     else:
         lines.append("-- 需使用人员确认命中项、原因、风险与优化方案后才可继续")
         lines.append(f"-- 确认改写后重新审计：{reaudit}")
+    if body_sha256:
+        lines.append(f"-- 正文 sha256: {body_sha256}")
+        lines.append(f"-- 声明校验：{verify}")
     lines.append("-- 本声明由 sql-audit 生成，改动 SQL 后需重新审计")
     return lines
 
@@ -1103,10 +1271,21 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--header-out", metavar="PATH",
                         help="Write a copy of the script prefixed with the banner to PATH "
                              "(the audited input file is never modified)")
+    parser.add_argument("--whitelist", metavar="PATH",
+                        help="存量 WARN 白名单文件（RULE 或 RULE:table1,table2 每行一条）；"
+                             "未指定时自动读取当前目录 .sql-audit-whitelist")
+    parser.add_argument("--verify-header", action="store_true",
+                        help="校验 --file 顶部 SQL-AUDIT 声明的正文 sha256；"
+                             "一致返回 0，不一致或缺失返回 2")
+    parser.add_argument("--write-evidence", metavar="JSONL",
+                        help="把本次审计结果（含正文 sha256、时间、退出码）追加为该 JSONL 文件的一行")
     args = parser.parse_args(argv)
 
     if not (args.file or args.sql or args.command):
         parser.error("需要 --file、--sql 或 --command 之一")
+    if args.verify_header and not args.file:
+        print("ERROR --verify-header 只能配合 --file 使用", file=sys.stderr)
+        return 3
 
     sql_fragments: list[str] = []
     if args.file or args.sql:
@@ -1127,14 +1306,54 @@ def main(argv: Optional[list[str]] = None) -> int:
             print("ERROR 未从 --command 中提取到 SQL 字面量/文件，请改用 --file 或 --sql", file=sys.stderr)
             return 3
 
-    sql = "\n;\n".join(sql_fragments)
+    raw_sql = "\n;\n".join(sql_fragments)
+    banner_lines, sql = split_banner(raw_sql)
+    digest = body_sha256(sql)
+
+    if args.verify_header:
+        if banner_lines is None:
+            print("声明校验：MISSING（文件顶部没有 SQL-AUDIT 声明，视为未审）")
+            return 2
+        declared = parse_banner_hash(banner_lines)
+        if declared is None:
+            print("声明校验：MISSING（声明中没有正文 sha256，旧版声明需重新审计）")
+            return 2
+        if declared != digest:
+            print("声明校验：MISMATCH（正文与声明不一致，原审计结论作废，需重新审计）")
+            print(f"声明 sha256：{declared}")
+            print(f"当前正文 sha256：{digest}")
+            return 2
+        print(f"声明校验：OK（正文 sha256 与声明一致：{digest}）")
+        return 0
+
+    wl_path: Optional[Path] = None
+    if args.whitelist:
+        wl_path = Path(args.whitelist)
+        if not wl_path.is_file():
+            print(f"ERROR 白名单文件不存在: {wl_path}", file=sys.stderr)
+            return 3
+    else:
+        default_wl = Path.cwd() / ".sql-audit-whitelist"
+        if default_wl.is_file():
+            wl_path = default_wl
+    whitelist: dict[str, Optional[set[str]]] = {}
+    if wl_path is not None:
+        try:
+            whitelist = load_whitelist(wl_path)
+        except (OSError, ValueError) as exc:
+            print(f"ERROR 读取白名单失败: {exc}", file=sys.stderr)
+            return 3
+
     context = args.context or args.command
     intent = args.intent
     if args.intent == "auto" and not context:
         intent = "execute"  # no context: conservative default
 
-    result = audit_sql(sql, intent=intent, context=context)
-    header = build_header(result, args.file) if (args.emit_header or args.header_out) else []
+    result = audit_sql(sql, intent=intent, context=context, whitelist=whitelist)
+    if wl_path is not None:
+        result.notes.append(f"白名单：{wl_path}")
+    header = build_header(result, args.file, body_sha256=digest) \
+        if (args.emit_header or args.header_out) else []
     if args.header_out:
         out_path = Path(args.header_out)
         if args.file and out_path.exists() and out_path.resolve() == Path(args.file).resolve():
@@ -1145,8 +1364,32 @@ def main(argv: Optional[list[str]] = None) -> int:
             body += "\n"
         out_path.write_text(body, encoding="utf-8")
         print(f"已写出带声明副本：{out_path}", file=sys.stderr)
+
+    exit_code = {"PASS": 0, "WARN": 1, "BLOCKED": 2}[result.verdict]
+    if args.write_evidence:
+        record = result.to_dict()
+        record.update({
+            "schema": "sql-audit-evidence/1",
+            "timestamp": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "exit_code": exit_code,
+            "body_sha256": digest,
+            "input_mode": "file" if args.file else ("sql" if args.sql else "command"),
+            "file": str(Path(args.file).resolve()) if args.file else None,
+            "whitelist": str(wl_path) if wl_path is not None else None,
+            "context": context,
+        })
+        ev_path = Path(args.write_evidence)
+        try:
+            ev_path.parent.mkdir(parents=True, exist_ok=True)
+            with ev_path.open("a", encoding="utf-8", newline="\n") as fh:
+                fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+        except OSError as exc:
+            print(f"ERROR 审计证据写入失败: {exc}", file=sys.stderr)
+            return 3
+
     if args.json:
         payload = result.to_dict()
+        payload["body_sha256"] = digest
         if header:
             payload["header"] = header
         print(json.dumps(payload, ensure_ascii=False, indent=2))
@@ -1155,7 +1398,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             print("\n".join(header))
             print("-- " + "-" * 60)
         print(render_text(result))
-    return {"PASS": 0, "WARN": 1, "BLOCKED": 2}[result.verdict]
+    return exit_code
 
 
 def read_sql_input(file_path: str | None, sql_text: str | None) -> str:

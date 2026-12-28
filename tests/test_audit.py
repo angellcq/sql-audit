@@ -969,5 +969,213 @@ class CliTests(unittest.TestCase):
         self.assertEqual(p.read_text(encoding="utf-8"), original)
 
 
+class BannerHashAndWhitelistTests(unittest.TestCase):
+    SQL = "SELECT a FROM t WHERE dayidx = '2026-12-22';\n"
+
+    def test_body_hash_ignores_banner_when_present(self):
+        h = audit_sql.body_sha256(self.SQL)
+        r = audit_sql.audit_sql(self.SQL, intent="output")
+        header = audit_sql.build_header(r, "q.sql", body_sha256=h)
+        text = "\n".join(header) + "\n\n" + self.SQL
+        banner, rest = audit_sql.split_banner(text)
+        self.assertIsNotNone(banner)
+        self.assertEqual(audit_sql.parse_banner_hash(banner), h)
+        self.assertEqual(audit_sql.body_sha256(rest), h)
+        self.assertIn("--verify-header", "\n".join(banner))
+
+    def test_crlf_and_blank_edges_do_not_change_hash(self):
+        lf = "SELECT a FROM t\nWHERE dayidx = '2026-12-22'"
+        crlf = "\r\n" + lf.replace("\n", "\r\n") + "\r\n"
+        self.assertEqual(audit_sql.body_sha256(lf), audit_sql.body_sha256(crlf))
+
+    def test_any_sql_edit_changes_hash(self):
+        edited = self.SQL.replace("dayidx = '2026-12-22'", "dayidx = '2026-12-23'")
+        self.assertNotEqual(audit_sql.body_sha256(self.SQL), audit_sql.body_sha256(edited))
+
+    def test_split_banner_leaves_plain_sql_untouched(self):
+        plain = "-- 普通注释\nSELECT 1;\n"
+        banner, body = audit_sql.split_banner(plain)
+        self.assertIsNone(banner)
+        self.assertEqual(body, plain)
+
+    def test_whitelist_requires_all_tables_of_finding(self):
+        wl = {"SAME-TABLE-MULTI-REF-OUTPUT": {"a"}}
+        f = audit_sql.Finding("WARN", "SAME-TABLE-MULTI-REF-OUTPUT", 1, "s", "r", "k", [], ["a", "b"])
+        self.assertFalse(audit_sql.is_whitelisted(f, wl))
+        f_one = audit_sql.Finding("WARN", "SAME-TABLE-MULTI-REF-OUTPUT", 1, "s", "r", "k", [], ["A"])
+        self.assertTrue(audit_sql.is_whitelisted(f_one, wl))
+
+    def test_whitelist_never_matches_blocked_finding(self):
+        wl = {"SAME-TABLE-MULTI-REF": None}
+        f = audit_sql.Finding("BLOCKED", "SAME-TABLE-MULTI-REF", 1, "s", "r", "k", [], ["a"])
+        self.assertFalse(audit_sql.is_whitelisted(f, wl))
+
+    def test_whitelist_suppresses_output_warn_by_table(self):
+        sql = (
+            "WITH d1 AS (SELECT def2, dfmc FROM yfkxsb_b WHERE dayidx = '2026-12-22'), "
+            "d2 AS (SELECT def2, dfmc FROM yfkxsb_b WHERE dayidx = '2026-12-23') "
+            "SELECT d1.def2 FROM d1 JOIN d2 ON d2.def2 = d1.def2"
+        )
+        base = audit_sql.audit_sql(sql, intent="output")
+        self.assertEqual(base.verdict, "WARN", codes(base))
+
+        wl = {"SAME-TABLE-MULTI-REF-OUTPUT": {"yfkxsb_b"}}
+        r = audit_sql.audit_sql(sql, intent="output", whitelist=wl)
+        self.assertEqual(r.verdict, "PASS", codes(r))
+        self.assertEqual(r.verdict_label, "OUTPUT_PASS")
+        self.assertTrue(any(f.rule == "SAME-TABLE-MULTI-REF-OUTPUT" for f in r.suppressed))
+        self.assertFalse(r.execution_approved)
+
+    def test_whitelist_wrong_table_keeps_warn(self):
+        sql = (
+            "WITH d1 AS (SELECT def2, dfmc FROM yfkxsb_b WHERE dayidx = '2026-12-22'), "
+            "d2 AS (SELECT def2, dfmc FROM yfkxsb_b WHERE dayidx = '2026-12-23') "
+            "SELECT d1.def2 FROM d1 JOIN d2 ON d2.def2 = d1.def2"
+        )
+        r = audit_sql.audit_sql(sql, intent="output",
+                                whitelist={"SAME-TABLE-MULTI-REF-OUTPUT": {"other_table"}})
+        self.assertEqual(r.verdict, "WARN", codes(r))
+        self.assertEqual(r.suppressed, [])
+
+    def test_audit_sql_whitelist_reports_blocked_rule_in_note(self):
+        r = audit_sql.audit_sql("DELETE FROM t", intent="execute",
+                                whitelist={"EXEC-UNBOUNDED-WRITE": None})
+        self.assertEqual(r.verdict, "BLOCKED")
+        self.assertTrue(any("BLOCKED" in n and "EXEC-UNBOUNDED-WRITE" in n for n in r.notes), r.notes)
+
+
+class CliV04Tests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.script = str(SCRIPTS / "audit_sql.py")
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _run(self, *args: str, cwd=None) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, self.script, *args],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=30, cwd=cwd,
+        )
+
+    def test_header_out_verify_ok_then_tamper_mismatch(self):
+        p = self.tmp / "q.sql"
+        p.write_text("SELECT * FROM t WHERE dayidx = '2026-12-22';\n", encoding="utf-8")
+        out = self.tmp / "q.audited.sql"
+        r = self._run("--file", str(p), "--intent", "output", "--header-out", str(out))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        text = out.read_text(encoding="utf-8")
+        self.assertIn("-- 正文 sha256: ", text)
+        self.assertIn("--verify-header", text)
+
+        ok = self._run("--file", str(out), "--verify-header")
+        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+        self.assertIn("声明校验：OK", ok.stdout)
+
+        out.write_text(text + "SELECT 1;\n", encoding="utf-8")
+        bad = self._run("--file", str(out), "--verify-header")
+        self.assertEqual(bad.returncode, 2, bad.stdout + bad.stderr)
+        self.assertIn("MISMATCH", bad.stdout)
+
+    def test_verify_header_missing_banner_or_hash_returns_2(self):
+        p = self.tmp / "plain.sql"
+        p.write_text("SELECT a FROM t WHERE dayidx = '2026-12-22';\n", encoding="utf-8")
+        r = self._run("--file", str(p), "--verify-header")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("MISSING", r.stdout)
+
+        old = self.tmp / "old.sql"
+        old.write_text(
+            "-- SQL-AUDIT: WARN [X] 意图=output\n"
+            "-- 本声明由 sql-audit 生成，改动 SQL 后需重新审计\n\n"
+            "SELECT a FROM t WHERE dayidx = '2026-12-22';\n", encoding="utf-8")
+        r2 = self._run("--file", str(old), "--verify-header")
+        self.assertEqual(r2.returncode, 2)
+        self.assertIn("MISSING", r2.stdout)
+
+    def test_verify_header_rejects_non_file_input(self):
+        r = self._run("--verify-header", "--sql", "SELECT 1")
+        self.assertEqual(r.returncode, 3)
+
+    def test_cli_whitelist_suppresses_warn_and_shows_suppressed(self):
+        p = self.tmp / "q.sql"
+        p.write_text("SELECT * FROM t WHERE dayidx = '2026-12-22';\n", encoding="utf-8")
+        wl = self.tmp / "wl.txt"
+        wl.write_text("# 存量\nSELECT-STAR-OUTPUT\n", encoding="utf-8")
+        r = self._run("--file", str(p), "--intent", "output", "--whitelist", str(wl))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("OUTPUT_PASS", r.stdout)
+        self.assertIn("白名单已豁免", r.stdout)
+        self.assertIn("SELECT-STAR-OUTPUT", r.stdout)
+
+    def test_cli_whitelist_table_entry_used_for_same_table_warn(self):
+        p = self.tmp / "q.sql"
+        p.write_text(
+            "WITH d1 AS (SELECT def2, dfmc FROM yfkxsb_b WHERE dayidx = '2026-12-22'),\n"
+            "     d2 AS (SELECT def2, dfmc FROM yfkxsb_b WHERE dayidx = '2026-12-23')\n"
+            "SELECT d1.def2 FROM d1 JOIN d2 ON d2.def2 = d1.def2;\n", encoding="utf-8")
+        wl = self.tmp / "wl.txt"
+        wl.write_text("SAME-TABLE-MULTI-REF-OUTPUT:yfkxsb_b\n", encoding="utf-8")
+        r = self._run("--file", str(p), "--intent", "output", "--whitelist", str(wl))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("OUTPUT_PASS", r.stdout)
+        self.assertIn("yfkxsb_b", r.stdout)
+
+    def test_cli_whitelist_blocked_rule_still_blocked(self):
+        wl = self.tmp / "wl.txt"
+        wl.write_text("EXEC-UNBOUNDED-WRITE\n", encoding="utf-8")
+        r = self._run("--sql", "DELETE FROM t", "--intent", "execute", "--whitelist", str(wl))
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("BLOCKED", r.stdout)
+        self.assertIn("白名单不能豁免 BLOCKED 规则", r.stdout)
+
+    def test_cli_whitelist_missing_file_errors(self):
+        r = self._run("--sql", "SELECT 1", "--intent", "output",
+                      "--whitelist", str(self.tmp / "nope.txt"))
+        self.assertEqual(r.returncode, 3)
+        self.assertIn("白名单文件不存在", r.stderr)
+
+    def test_cli_whitelist_auto_discovered_in_cwd(self):
+        work = self.tmp / "proj"
+        work.mkdir()
+        (work / ".sql-audit-whitelist").write_text("SELECT-STAR-OUTPUT\n", encoding="utf-8")
+        r = self._run("--sql", "SELECT * FROM t WHERE dayidx = '2026-12-22'",
+                      "--intent", "output", cwd=str(work))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("OUTPUT_PASS", r.stdout)
+
+    def test_cli_write_evidence_appends_jsonl(self):
+        ev = self.tmp / "sub" / "audit.jsonl"
+        p = self.tmp / "q.sql"
+        p.write_text("SELECT * FROM t WHERE dayidx = '2026-12-22';\n", encoding="utf-8")
+        r1 = self._run("--file", str(p), "--intent", "output",
+                       "--write-evidence", str(ev))
+        self.assertEqual(r1.returncode, 1, r1.stdout + r1.stderr)
+        r2 = self._run("--file", str(p), "--intent", "execute",
+                       "--write-evidence", str(ev))
+        self.assertEqual(r2.returncode, 2, r2.stdout + r2.stderr)
+        lines = ev.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 2)
+        first = json.loads(lines[0])
+        second = json.loads(lines[1])
+        self.assertEqual(first["schema"], "sql-audit-evidence/1")
+        self.assertEqual(first["exit_code"], 1)
+        self.assertEqual(first["verdict"], "WARN")
+        self.assertEqual(second["exit_code"], 2)
+        self.assertEqual(second["verdict"], "BLOCKED")
+        self.assertEqual(first["body_sha256"], second["body_sha256"])
+        self.assertEqual(first["auditor_version"], audit_sql.AUDITOR_VERSION)
+        self.assertTrue(first["timestamp"])
+        self.assertTrue(first["file"].endswith("q.sql"))
+
+    def test_cli_json_carries_body_sha256_and_suppressed(self):
+        r = self._run("--sql", "SELECT 1", "--intent", "output", "--json")
+        data = json.loads(r.stdout)
+        self.assertEqual(data["body_sha256"], audit_sql.body_sha256("SELECT 1"))
+        self.assertEqual(data["suppressed"], [])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

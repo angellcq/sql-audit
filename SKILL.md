@@ -1,7 +1,7 @@
 ---
 name: sql-audit
 description: Use when 在 SQL/数据库操作被执行或交付之前（查询取数、写操作、DDL/DCL、存储过程与脚本调用、或仅输出脚本）：先识别意图再全类语句审计。
-version: 0.3.0
+version: 0.4.0
 ---
 
 # SQL 执行前审计（sql-audit）
@@ -79,8 +79,24 @@ python scripts/audit_sql.py --command "python run_sql.py query.sql"
 
 退出码：`0` = PASS，`1` = WARN（需人工确认），`2` = BLOCKED（不得执行），`3` = 用法/读取错误。
 output 路径的 `0` 在文本里打印为 `OUTPUT_PASS`：只代表**脚本输出规则**通过，不代表可执行；脚本要被执行，必须先改走 `--intent execute` 重新审计。
-`--json` 另带四个机器可读字段：`verdict_label`（`OUTPUT_PASS` 或原 verdict）、`execution_approved`（仅 execute 路径无命中时为 true）、`requires_execute_audit`（其取反）、`approval_scope`（恒为 `static-redlines-only`）。
+`--json` 另带四个机器可读字段：`verdict_label`（`OUTPUT_PASS` 或原 verdict）、`execution_approved`（仅 execute 路径无命中时为 true）、`requires_execute_audit`（其取反）、`approval_scope`（恒为 `static-redlines-only`）；v0.4.0 起还带 `auditor_version`、`body_sha256`（正文哈希）与 `suppressed`（被白名单豁免的存量 WARN）。
 脚本只做静态词法/结构审计（不限数据库类型，不需要数据库连接）；无法解析的动态拼接、存储过程内部逻辑仍需人工补充审计。
+
+### 存量 WARN 白名单 / 声明校验 / 证据留档（v0.4.0）
+
+```bash
+# 存量 WARN 白名单：每行 `RULE` 或 `RULE:table1,table2`，# 起注释；不指定时自动读 cwd 的 .sql-audit-whitelist
+python scripts/audit_sql.py --file report.sql --intent output --whitelist .sql-audit-whitelist
+# 校验交付脚本顶部的声明与正文是否一致（一致 0 / 不一致或缺失 2；只查完整性，不重新判定）
+python scripts/audit_sql.py --file report.audited.sql --verify-header
+# 把本次审计追加留档为 JSONL 的一行
+python scripts/audit_sql.py --file report.sql --intent output --write-evidence audit-evidence.jsonl
+```
+
+- **白名单只豁免 WARN，永远不豁免 BLOCKED**（列出 BLOCKED 规则会被忽略并在提示里说明）。`RULE` 一行 = 整条规则豁免；`RULE:table` = 仅当该条 WARN 涉及的表**全部**在列表内才豁免（表名按 SQL 中的标识符最后一段、不区分大小写；新增表仍会重新 WARN）。被豁免的条目仍打印在文本「白名单已豁免」与 JSON `suppressed` 里，`verdict`/退出码按豁免后的命中计算。
+- **白名单是存量债务台账**，不是放行新问题的捷径：新写的 SQL 不靠加白名单过关；execute 路径的 BLOCKED 红线没有白名单通道。表级豁免只对带表名的规则（`SAME-TABLE-MULTI-REF-OUTPUT`、`MULTI-TABLE-JOIN*`、`MIXED-RAW-TABLE-JOIN`、`MULTI-DAY-*`、`NO-FILTER-SCAN`）生效，其余规则只能用整条 `RULE` 形式。
+- **正文 sha256**：声明里带 `-- 正文 sha256: <64 位 hex>`（按**去掉声明头后的正文**计算；BOM、行尾换行风格、首尾空行归一，其余逐字比对），并附 `--verify-header` 校验命令。正文任何改动即 MISMATCH（退出码 2，视为未审，需重新审计）。声明仍可被整体删除或伪造，所以它仍是 L2 留痕而不是门禁。
+- **证据留档**：`--write-evidence <jsonl>` 追加一行 JSON（`schema: sql-audit-evidence/1`、`timestamp`、`exit_code`、`body_sha256`、`file`、`input_mode`、`context`、`whitelist`、`auditor_version`、`verdict`、`findings`、`suppressed`）；写入失败返回退出码 3，不静默丢证据。
 
 ## 判定分级（所有语句类型都审）
 
@@ -147,12 +163,15 @@ python scripts/audit_sql.py --file report.sql --intent output --header-out repor
 
 ```sql
 -- SQL-AUDIT: WARN [SAME-TABLE-MULTI-REF-OUTPUT] 意图=output
+-- 审计器：sql-audit 0.4.0
 -- 执行安全：未认证（output 只审脚本写法）；WARN 与 OUTPUT_PASS 都不等于可执行
 -- 执行前必须：python scripts/audit_sql.py --file report.sql --intent execute
+-- 正文 sha256: 10c8a09f44968628f374b148d07bf02ec7140d173e1556f7b59032d1f9b32222
+-- 声明校验：python scripts/audit_sql.py --file report.sql --verify-header
 -- 本声明由 sql-audit 生成，改动 SQL 后需重新审计
 ```
 
-审计器本身只读，**不修改被审计的原文件**；`--header-out` 指向输入文件会被拒绝（退出码 3）。声明里不放行号（行号随编辑漂移），只放规则号与重审命令，拿到脚本的人可原样复现审计；`--json` 时声明以 `header` 数组返回，便于交付流程自动拼接。
+审计器本身只读，**不修改被审计的原文件**；`--header-out` 指向输入文件会被拒绝（退出码 3）。声明里不放行号（行号随编辑漂移），只放规则号与重审命令，拿到脚本的人可原样复现审计；`--json` 时声明以 `header` 数组返回，便于交付流程自动拼接。`-- 正文 sha256` 行给出正文指纹（不含声明头），接收方可用 `--verify-header` 核对脚本审计后有没有被改过；这个校验只证明「与审计时一致」，不证明审得对，声明本身也可被伪造或删除。
 
 **`--header-out` 会改编码，交付前先想清楚**：副本统一按 UTF-8（无 BOM）写出，换行跟随运行平台默认（Windows 为 CRLF，Linux/macOS 为 LF）。源文件是 GBK/GB18030 且含中文字面量（`WHERE name = '张三'`）时，接收方按本地编码打开会乱码，部分客户端把坏字节替换成 `?` 继续执行——查不到数据却不报错。面向本地编码环境交付时，优先只用 `--emit-header` 把声明打印出来（原文件不动、编码不变）；确实要给带声明的文件，先确认接收方按 UTF-8 读取。
 
@@ -198,7 +217,7 @@ python scripts/audit_sql.py --file report.sql --intent output --header-out repor
 
 1. 交付 `.sql` 必须带 `--emit-header` 生成的声明，`OUTPUT_PASS` / `WARN` / `BLOCKED` 一律要带；不带声明的脚本视为未审。
 2. 交付时把审计输出与退出码一起贴出（`0` PASS 或 OUTPUT_PASS / `1` WARN / `2` BLOCKED）。只贴结论不贴退出码、或只口头说“已审”，都算没审。
-3. 声明只记录“当时是什么结论”，**不防篡改**：改动 SQL 后必须重新审计；声明里刻意不放行号（行号会漂移）。
+3. 声明记录“当时是什么结论”与正文 sha256（`--verify-header` 可查出审后改动）；改动 SQL 后必须重新审计；声明里刻意不放行号（行号会漂移）。哈希只能发现改动、不阻止改动，声明本身也可被整份伪造或删除。
 4. 贴出的 `OUTPUT_PASS` 只证明脚本写法过审，**不证明可以执行**；执行前必须再走一次 `--intent execute`。
 
 **L4 条款（声明层）**：
