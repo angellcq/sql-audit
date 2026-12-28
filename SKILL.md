@@ -196,6 +196,7 @@ python scripts/audit_sql.py --file report.sql --intent output --header-out repor
 
 - `hooks/claude_code_hooks.json` 是 Claude Code 的就绪配置：替换 `C:/path/to/sql-audit` 为技能实际目录后合并进项目的 `.claude/settings.json`。注意它的 `matcher` 是 `"Bash"`，**只覆盖 Bash 工具里的命令**；执行若发生在别的工具（MCP 数据库服务器、其他 Agent 的执行工具）不会触发。Hermes / Codex / OpenCode 的就绪写法、装完必须做的验证（Codex 的 `/hooks` 信任、Hermes 的 `hooks test` + 真命令实测）见 `hooks/README.md`；OpenCode 插件在 `hooks/opencode/sql-audit.ts`。
 - **门禁对 heredoc/echo 写文件本身不拦截，真正触发拦截的是命令文本或目标脚本里出现「解释器 + 数据库驱动特征 + 执行调用」**：实测 `cat > x.py <<'EOF' … SELECT * FROM t … EOF`、`cat > x.sql …` 均放行；但命令里（含 heredoc 内部按行切分后的某一行）出现 `python -c "…sqlite3…execute('SELECT * FROM t')…"` 这类文本就会被当执行审计并 BLOCKED；**驱动名单独出现就足够**——命令里带 `import dmPython`（没有任何 `.execute(`）也会被拦成「识别到 SQL 执行但无法静态提取 SQL 文本」。同理，运行 `python scripts/audit_sql.py --sql ...` 时钩子会读取审计器源码，因源码自身含驱动与 `execute` 字样而误拦（相对路径找不到该文件时反而不触发）。写含驱动执行示例的探针脚本改用 `write_file` 工具（不在钩子 `matcher` 覆盖内），再用 `python <探针绝对路径>` 运行——不要把探针正文直接塞进 `terminal` 的 heredoc/`-c`。
+- **测试审计器自身也会被这道钩子拦**：`python scripts/audit_sql.py --file x.sql` 命中「解释器 + `.sql` 参数」被判为要执行 SQL，报「识别到 SQL 执行操作但无法静态提取 SQL 文本」；heredoc/命令里含两表引用的 SQL 文本则会被按 execute 审计并 BLOCKED（`SAME-TABLE-MULTI-REF`）。`--file` 不校验扩展名——探针用 `write_file` 落成 `.txt`、命令文本里不出现 `.sql` 就能正常跑；在 shell 里 `export SQL_AUDIT_ALLOW_UNPARSED=1` 无效，钩子读的是 Hermes 进程自己的环境变量而非子 shell 的。
 - **命令包装盲区（未修复前按未拦截对待）**：`parse_segment_program` 只剥 `sudo`/`env` 等前缀，不识别 `rtk` 包装——`rtk psql -c "SELECT * FROM t"` 会放行（RTK 会把 `psql` 改写为 `rtk psql`）；`sh -c "psql ..."`/`bash -c "psql ..."` 中紧贴引号的 `psql` 也匹配不到 `SQL_CLIENT_RE` 的边界字符集。与改写类钩子共存时先确认命令到达门禁前是否已被改写：Hermes shell hook 作为 first-party observer 先于插件钩子看到原始命令；OpenCode 目录插件同在 `execute.before` 上按加载顺序原地改 `command`，`rtk.ts` 先加载就会把 `psql` 改掉再交给 `sql-audit.ts`。
 - 具体某家 harness 的配置文件字段以该产品当前文档为准；本技能只预置已核对过的写法，其余不猜——**未验证的钩子等于没有钩子**，只是看起来接上了。Hermes / OpenCode / Codex 的可复现部署与验收步骤（含免 TTY 授权、免重启生效、`opencode plugin list` 不列目录插件这类验收陷阱）见 `references/harness-hooks.md` 的「部署与验收」节。
 - **接非 Claude Code 的 harness 前先读 `references/harness-hooks.md`**：四家（Claude Code / Codex / OpenCode / Hermes）的载体、阻塞语义、静默失效点，以及「WARN 不能统一按 ask 处理」的方言映射——Codex 不支持 `ask`，会标记钩子失败后继续执行，等于净放行；它的非 managed 钩子还必须先 `/hooks` 信任，否则被跳过。挂不上时的 L0–L4 降级阶梯也在该文件。
@@ -276,7 +277,7 @@ sql-audit/
     └── test_audit.py
 ```
 
-**这份技能有两个副本**：git 仓库（源码，本机 `D:\GitHub.com\sql-audit`）与 `%LOCALAPPDATA%\hermes\skills\sql-audit\`（Hermes 真正加载的部署副本）。只改部署副本会被下一次同步覆盖，只改仓库则 Hermes 里跑的仍是旧版：**改仓库 → 拷到部署副本（含 `references/`、`hooks/opencode/` 等子目录）→ 逐个 `cmp -s` 比对 → 在部署副本里跑 `python -m unittest discover -s tests`**，再用 `skill_view` 确认 `readiness_status: available`。新增文件必须同时补进上面的目录树——树里漏一项，照它打包就会少文件。
+**这份技能有两个副本**：git 仓库（源码，本机 `D:\GitHub.com\sql-audit`）与 `%LOCALAPPDATA%\hermes\skills\sql-audit\`（Hermes 真正加载的部署副本）。只改部署副本会被下一次同步覆盖，只改仓库则 Hermes 里跑的仍是旧版：**改仓库 → 拷到部署副本（含 `references/`、`hooks/opencode/` 等子目录）→ 逐个 `cmp -s` 比对 → 在部署副本里跑 `python -m unittest discover -s tests`**，再用 `skill_view` 确认 `readiness_status: available`。新增文件必须同时补进上面的目录树——树里漏一项，照它打包就会少文件。**给声明头新增摘要/校验字段时，哈希必须按「去掉声明头之后的正文」计算**（声明头以首行 `-- SQL-AUDIT:` 开头、末行 `-- 本声明由 sql-audit 生成` 收尾，末行必须永远留在最后），否则 `--header-out` 一写入声明就改变哈希、自指失配；比对前先归一化 BOM 与 CRLF/LF（Windows 写文件默认产 CRLF），不然同一份文件会被判成不一致。
 
 ## 发布物料
 
