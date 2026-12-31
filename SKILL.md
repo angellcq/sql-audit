@@ -289,6 +289,7 @@ sql-audit/
 │   ├── README.md
 │   ├── claude_code_hooks.json
 │   ├── dsh/                     # DeepSeek Harness 插件（index.js + cordis.patch.yml + locale/ + icon.svg）
+│   │   └── test/                # DSH 钩子自测（dsh-hook.test.mjs）
 │   └── opencode/
 │       └── sql-audit.ts
 ├── templates/
