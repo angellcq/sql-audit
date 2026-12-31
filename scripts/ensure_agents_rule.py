@@ -36,7 +36,7 @@ from typing import Optional
 
 RULE_BEGIN = "<!-- SQL-AUDIT-RULE:BEGIN -->"
 RULE_END = "<!-- SQL-AUDIT-RULE:END -->"
-RULE_VERSION = 2
+RULE_VERSION = 3
 
 RULE_BODY = f"""{RULE_BEGIN}
 <!-- SQL-AUDIT-RULE:VERSION {RULE_VERSION} -->
@@ -50,6 +50,9 @@ RULE_BODY = f"""{RULE_BEGIN}
   多日 UNION 分支都算），优先写成单次扫描 + `CASE WHEN` 条件聚合，或按日分次查询取回本机比较；笛卡尔积一律禁止。
 - **output 的 `0` 只是 `OUTPUT_PASS`**：只代表脚本写法通过，不代表可执行；任何 WARN 都不等于执行安全，
   脚本要执行必须重跑 `--intent execute`。交付脚本用 `--emit-header` 附上执行前置声明。
+- **列名与别名保真**：改写使用人员给出的 SQL，或继续派生/修改已生成的 SQL 时，输出列名与别名一律保持原样，
+  没有明确要求不得改名、合并、调序已有列（新增列只追加在末尾）；确需改名必须先给出「原名 → 新名」对照与理由并获确认。
+  改写/派生脚本用 `--baseline <原脚本>` 重新审计，基线列缺失/改名会被判 WARN `COLUMN-NAME-DRIFT`。
 - **审计覆盖所有操作**：不限于 SELECT，还包括 INSERT / UPDATE / DELETE / MERGE、DDL、DCL、存储过程与脚本调用；
   不得执行无边界写操作（无 WHERE 的 UPDATE/DELETE、TRUNCATE/DROP 等）。
 - **命中阻断项即停止**，不自行改写，交使用人判断；数据库类型不限定；连接凭据不得写入 SQL 或日志。

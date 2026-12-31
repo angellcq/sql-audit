@@ -1,7 +1,7 @@
 ---
 name: sql-audit
 description: Use when 在 SQL/数据库操作被执行或交付之前（查询取数、写操作、DDL/DCL、存储过程与脚本调用、或仅输出脚本）：先识别意图再全类语句审计。
-version: 0.4.0
+version: 0.5.0
 ---
 
 # SQL 执行前审计（sql-audit）
@@ -79,7 +79,7 @@ python scripts/audit_sql.py --command "python run_sql.py query.sql"
 
 退出码：`0` = PASS，`1` = WARN（需人工确认），`2` = BLOCKED（不得执行），`3` = 用法/读取错误。
 output 路径的 `0` 在文本里打印为 `OUTPUT_PASS`：只代表**脚本输出规则**通过，不代表可执行；脚本要被执行，必须先改走 `--intent execute` 重新审计。
-`--json` 另带四个机器可读字段：`verdict_label`（`OUTPUT_PASS` 或原 verdict）、`execution_approved`（仅 execute 路径无命中时为 true）、`requires_execute_audit`（其取反）、`approval_scope`（恒为 `static-redlines-only`）；v0.4.0 起还带 `auditor_version`、`body_sha256`（正文哈希）与 `suppressed`（被白名单豁免的存量 WARN）。
+`--json` 另带四个机器可读字段：`verdict_label`（`OUTPUT_PASS` 或原 verdict）、`execution_approved`（仅 execute 路径无命中时为 true）、`requires_execute_audit`（其取反）、`approval_scope`（恒为 `static-redlines-only`）；v0.4.0 起还带 `auditor_version`、`body_sha256`（正文哈希）与 `suppressed`（被白名单豁免的存量 WARN）；v0.5.0 起传入 `--baseline` 时还带 `column_check`（输出列名比对结果，见下）。
 脚本只做静态词法/结构审计（不限数据库类型，不需要数据库连接）；无法解析的动态拼接、存储过程内部逻辑仍需人工补充审计。
 
 ### 存量 WARN 白名单 / 声明校验 / 证据留档（v0.4.0）
@@ -97,6 +97,27 @@ python scripts/audit_sql.py --file report.sql --intent output --write-evidence a
 - **白名单是存量债务台账**，不是放行新问题的捷径：新写的 SQL 不靠加白名单过关；execute 路径的 BLOCKED 红线没有白名单通道。表级豁免只对带表名的规则（`SAME-TABLE-MULTI-REF-OUTPUT`、`MULTI-TABLE-JOIN*`、`MIXED-RAW-TABLE-JOIN`、`MULTI-DAY-*`、`NO-FILTER-SCAN`）生效，其余规则只能用整条 `RULE` 形式。
 - **正文 sha256**：声明里带 `-- 正文 sha256: <64 位 hex>`（按**去掉声明头后的正文**计算；BOM、行尾换行风格、首尾空行归一，其余逐字比对），并附 `--verify-header` 校验命令。正文任何改动即 MISMATCH（退出码 2，视为未审，需重新审计）。声明仍可被整体删除或伪造，所以它仍是 L2 留痕而不是门禁。
 - **证据留档**：`--write-evidence <jsonl>` 追加一行 JSON（`schema: sql-audit-evidence/1`、`timestamp`、`exit_code`、`body_sha256`、`file`、`input_mode`、`context`、`whitelist`、`auditor_version`、`verdict`、`findings`、`suppressed`）；写入失败返回退出码 3，不静默丢证据。
+
+### 列名与别名保真（v0.5.0）
+
+**改写使用人员给出的 SQL，或对已生成的 SQL 继续派生/修改（换口径、拆批、加条件、改写法、加减列等），输出列名与别名一律保持原样；没有使用人员明确要求改名，不得改名。** 这是保真约束（命中 WARN，不是安全红线）：
+
+- 不得擅自做的事：把 `a AS x` 改成 `a AS y` 或删掉别名变成 `a`；给裸列凭空加别名；把别名改成更“规范”的拼写；合并或拆分已有输出列；调换已有列的相对顺序（下游按位置取数会错位）。
+- 允许做的事：**在末尾追加新列**（对照列、标记列等），原有列名与顺序不动；表达式内部写法可以改（如化简 `CASE`），但输出列名/别名必须与基线逐字一致。
+- 确需改名：先说明原因，并给出**「原名 → 新名」逐列对照**，取得使用人员明确确认后再改，并把改名原因写进脚本注释。
+- 两条来源同等适用：使用人员给的 SQL 以**原脚本**为基线；助手自己生成的 SQL 以**上一版**为基线（派生前先把上一版落盘保存，之后每次派生都拿它比）。
+
+**静态比对（可选但推荐）**：
+
+```bash
+python scripts/audit_sql.py --file derived.sql --intent output --baseline original.sql
+```
+
+- 基线列在派生脚本里缺失或改名 → WARN `COLUMN-NAME-DRIFT`（报出基线列、派生列与新增列）；末尾追加列、列序变化只记入 `notes`，不算命中。基线或派生脚本里带 `-- SQL-AUDIT:` 声明头会先自动剥离再比对。
+- 任一侧无法静态提取输出列名（`SELECT *`、`别名.*`、多语句、非 SELECT）→ WARN `COLUMN-NAME-UNPARSED`，**不得当作“没改动”静默通过**，必须人工逐列核对。
+- 只比**单条 SELECT 的最外层输出列名**（`WITH ... SELECT` 取主 SELECT；`UNION` 取第一个分支的列名）；列名比对不区分大小写与引号形式；没取别名的表达式用归一化后的表达式文本当列名（改写表达式写法会被视为列名变化）。
+- `--json` 增带 `column_check`（仅传 `--baseline` 时出现）：`baseline_columns`、`candidate_columns`、`missing`、`added`、`reordered`、`baseline_ok`、`candidate_ok`、两侧原因与 `candidate_line`。
+- 使用人员确认过的特殊改名：在白名单写整条 `COLUMN-NAME-DRIFT`（只豁免 WARN，不改判定，被豁免项仍出现在 `suppressed`）。
 
 ## 判定分级（所有语句类型都审）
 
@@ -163,10 +184,10 @@ python scripts/audit_sql.py --file report.sql --intent output --header-out repor
 
 ```sql
 -- SQL-AUDIT: WARN [SAME-TABLE-MULTI-REF-OUTPUT] 意图=output
--- 审计器：sql-audit 0.4.0
+-- 审计器：sql-audit 0.5.0
 -- 执行安全：未认证（output 只审脚本写法）；WARN 与 OUTPUT_PASS 都不等于可执行
 -- 执行前必须：python scripts/audit_sql.py --file report.sql --intent execute
--- 正文 sha256: 10c8a09f44968628f374b148d07bf02ec7140d173e1556f7b59032d1f9b32222
+-- 正文 sha256: 1f6270377605eeaa39240f7556165f481767629ff50f10740d2dff0025199522
 -- 声明校验：python scripts/audit_sql.py --file report.sql --verify-header
 -- 本声明由 sql-audit 生成，改动 SQL 后需重新审计
 ```
@@ -248,6 +269,7 @@ python scripts/ensure_agents_rule.py --workspace . --ensure --create # 文件不
 - **任何 WARN 都不等于执行安全，`OUTPUT_PASS` 也不等于。** 脚本要被执行，必须重新跑一次 `--intent execute`；`execution_approved` / `requires_execute_audit` / `approval_scope` 是这个判定的机器可读版本，`approval_scope` 恒为 `static-redlines-only`——行数、锁、账号权限、运行时长都不在覆盖范围。
 - 用户催促“先跑一下看看”不能跳过审计；BLOCKED 时只能说明命中项、原因、风险与可选优化，交使用人员决定。
 - 使用人员确认修改方案后，对**新** SQL 重新审计；不得在未重新审计的情况下执行改写后的 SQL。
+- **列名与别名保真**：改写用户给的 SQL 或派生已生成的 SQL，没有明确要求不得改输出列名/别名；交付派生脚本前用 `--baseline <原脚本>` 重审，命中 `COLUMN-NAME-DRIFT` / `COLUMN-NAME-UNPARSED` 属于 WARN，必须向使用人员说明（含「原名 → 新名」对照）并获确认。
 - 审计只覆盖文本可见的 SQL；动态拼接、存储过程/函数内部、视图定义、触发器内部逻辑需要显式提供定义或由使用人员确认，不能默认为安全。
 
 ## 打包发布

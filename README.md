@@ -98,11 +98,16 @@ python scripts/audit_sql.py --file report.audited.sql --verify-header
 
 # 审计结果追加留档为 JSONL（一行一次，含时间、退出码、正文 sha256）
 python scripts/audit_sql.py --file report.sql --intent output --write-evidence audit-evidence.jsonl
+
+# 派生/改写脚本比对基线：输出列名被删改判 WARN COLUMN-NAME-DRIFT（追加列/调序只记 notes）
+python scripts/audit_sql.py --file derived.sql --intent output --baseline original.sql
 ```
 
 退出码：`0` PASS，`1` WARN（需人工确认），`2` BLOCKED（不得执行），`3` 用法/读取错误。
 
-output 路径的 `0` 打印为 `OUTPUT_PASS`：只代表脚本输出规则通过，**不代表可执行**；脚本要执行必须先改走 `--intent execute` 重新审计。`--json` 额外给出 `verdict_label`、`execution_approved`、`requires_execute_audit`、`approval_scope`（恒为 `static-redlines-only`，不含行数/锁/权限/时长），以及 `auditor_version`、`body_sha256`、`suppressed`（白名单豁免的存量 WARN）。
+output 路径的 `0` 打印为 `OUTPUT_PASS`：只代表脚本输出规则通过，**不代表可执行**；脚本要执行必须先改走 `--intent execute` 重新审计。`--json` 额外给出 `verdict_label`、`execution_approved`、`requires_execute_audit`、`approval_scope`（恒为 `static-redlines-only`，不含行数/锁/权限/时长），以及 `auditor_version`、`body_sha256`、`suppressed`（白名单豁免的存量 WARN）；传入 `--baseline` 时还给出 `column_check`（基线列、派生列、`missing`、`added`、`reordered` 与两侧是否可解析）。
+
+**列名与别名保真（v0.5.0）**：改写使用人员给出的 SQL 或对已生成的 SQL 继续派生/修改时，输出列名与别名保持原样，没有明确要求不得改名、去别名、合并或调序已有列；新增列只追加在末尾。`--baseline <原脚本>` 比对基线输出列名：基线列缺失/改名判 WARN `COLUMN-NAME-DRIFT`，任一侧无法静态提取（`SELECT *`、`别名.*`、多语句、非 SELECT）判 WARN `COLUMN-NAME-UNPARSED`（不静默通过）。只比对单条 SELECT 的最外层输出列名，列名比较忽略大小写与引号写法。
 
 白名单只豁免 WARN，BLOCKED 红线不可豁免；`RULE:table` 需该条 WARN 涉及的表全部在列表内。声明里的正文 sha256 只覆盖正文（不含声明头），改动 SQL 后 `--verify-header` 返回 `MISMATCH`（退出码 2）。
 
@@ -141,7 +146,14 @@ python -m unittest discover -s tests -v
 
 ## 变更记录
 
-**v0.4.0**（当前）
+**v0.5.0**（当前）
+
+- 新增输出列名/别名保真：改写使用人员给出的 SQL 或派生已生成的 SQL，没有明确要求不得改输出列名与别名、不得合并或调序已有列，新增列只能追加在末尾；确需改名须给出「原名 → 新名」对照并获确认。
+- `audit_sql.py` 新增静态输出列提取 `extract_output_columns()` 与比对 `compare_output_columns()`，CLI 新增 `--baseline <原脚本>`：基线列缺失/改名判 WARN `COLUMN-NAME-DRIFT`；任一侧无法静态解析（`SELECT *`、`别名.*`、多语句、非 SELECT）判 WARN `COLUMN-NAME-UNPARSED`，不静默通过；追加列与列序变化只记入 `notes`。`--json` 传入基线时增带 `column_check`。
+- 比对范围：单条 SELECT 的最外层输出列（`WITH ... SELECT` 取主 SELECT，`UNION` 取第一分支）；支持显式 `AS` 别名、隐式别名、裸列/限定列（取最后一段）、未取别名表达式（用归一化表达式文本作列名）、中文标识符与引号/方括号标识符；比对忽略大小写与引号形式。命中可用白名单整条 `COLUMN-NAME-DRIFT` 豁免（只豁免 WARN）。
+- `ensure_agents_rule.py` 规则块升 `RULE_VERSION 3`，追加列名保真条目；`SKILL.md`、`PROMPT.md`、`README.md` 同步；测试从 111 条增至 141 条（列提取、比对、`--baseline` 集成与 CLI）。
+
+**v0.4.0**
 
 - 声明头新增正文指纹与自校验：`--emit-header` / `--header-out` 输出 `-- 审计器：sql-audit 0.4.0`、`-- 正文 sha256: <hex>`（按去掉声明头后的正文计算；BOM/换行/首尾空行归一）和 `-- 声明校验：… --verify-header`；新增 `--verify-header`（`--file` 专用）：一致返回 0，正文被改或声明缺失/无 sha256 返回 2（视为未审）。哈希只能发现改动，声明仍可被删除或伪造，不改变 L2 定位。
 - 新增存量 WARN 白名单：`--whitelist <文件>`，未指定时自动读取当前目录 `.sql-audit-whitelist`；每行 `RULE`（整条规则）或 `RULE:table1,table2`（该条 WARN 涉及的表全部命中才豁免，按表名最后一段、不区分大小写）。只豁免 WARN，BLOCKED 永不豁免（列出即忽略并提示）；被豁免项在文本「白名单已豁免」和 JSON `suppressed` 中可见，`verdict`/退出码按豁免后计算。带表名的规则现在会记 `tables` 字段（`SAME-TABLE-MULTI-REF(-OUTPUT)`、`MULTI-TABLE-JOIN(-OUTPUT)`、`MIXED-RAW-TABLE-JOIN`、`MULTI-DAY-*`、`NO-FILTER-SCAN`）。

@@ -15,7 +15,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
-AUDITOR_VERSION = "0.4.0"
+AUDITOR_VERSION = "0.5.0"
 
 
 # ---------------------------------------------------------------------------
@@ -55,6 +55,7 @@ class AuditResult:
     findings: list[Finding]
     notes: list[str]
     suppressed: list[Finding] = field(default_factory=list)
+    column_check: Optional[dict[str, Any]] = None
 
     @property
     def verdict(self) -> str:
@@ -90,7 +91,7 @@ class AuditResult:
         return not self.execution_approved
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data = {
             "auditor_version": AUDITOR_VERSION,
             "verdict": self.verdict,
             "verdict_label": self.verdict_label,
@@ -105,6 +106,9 @@ class AuditResult:
             "suppressed": [f.to_dict() for f in self.suppressed],
             "notes": self.notes,
         }
+        if self.column_check is not None:
+            data["column_check"] = self.column_check
+        return data
 
 
 # ---------------------------------------------------------------------------
@@ -662,6 +666,245 @@ def split_ref_scopes(masked: str, ctes: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# Output column names: baseline fidelity check (v0.5.0)
+# ---------------------------------------------------------------------------
+# 列名/别名保真：改写用户给的 SQL 或派生已生成的 SQL 时，输出列名（含别名）
+# 必须与基线一致。这里只做静态提取（单条 SELECT 的最外层选择列表），
+# 提取不了就报 COLUMN-NAME-UNPARSED，不能当"没改动"。
+
+_COL_IDENT = r'(?:"[^"]+"|`[^`]+`|\[[^\]]+\]|[^\W\d][\w$#]*)'
+_COL_FULL_IDENT = rf"{_COL_IDENT}(?:\s*\.\s*{_COL_IDENT})*"
+
+_ITEM_TOKEN_RE = re.compile(
+    r"""
+    --[^\n]*                       |
+    /\*.*?\*/                      |
+    '(?:[^']|'')*'                 |
+    "(?:[^"]|"")*"                 |
+    `[^`]*`                        |
+    \[[^\]]*\]                     |
+    [^\W\d][\w$#]*                 |
+    \d+(?:\.\d+)?                  |
+    \|\||<=|>=|<>|!=|->>|->|::     |
+    [-+*/%=<>!~&|^?:@]             |
+    [(),.\[\]]
+    """,
+    re.X | re.S,
+)
+
+_ALIAS_STOPWORDS = {
+    "END", "NULL", "TRUE", "FALSE", "ASC", "DESC", "AND", "OR", "NOT", "IS", "IN",
+    "BETWEEN", "LIKE", "ESCAPE", "THEN", "ELSE", "WHEN", "CASE", "DISTINCT", "ALL",
+    "UNIQUE", "OVER", "PARTITION", "BY", "ORDER", "ROWS", "RANGE", "CURRENT", "ROW",
+    "UNBOUNDED", "PRECEDING", "FOLLOWING", "COLLATE", "DEFAULT",
+    "DAY", "DAYS", "MONTH", "MONTHS", "YEAR", "YEARS", "HOUR", "HOURS",
+    "MINUTE", "MINUTES", "SECOND", "SECONDS", "WEEK", "WEEKS", "QUARTER", "QUARTERS",
+}
+
+_SELECT_LIST_END_RE = re.compile(
+    r"\b(FROM|WHERE|GROUP\s+BY|HAVING|ORDER\s+BY|LIMIT|OFFSET|FETCH|UNION|"
+    r"INTERSECT|EXCEPT|WINDOW|INTO|FOR)\b",
+    re.I,
+)
+
+
+def _strip_sql_comments(raw: str) -> str:
+    parts: list[str] = []
+    pos = 0
+    for m in _ITEM_TOKEN_RE.finditer(raw):
+        if m.group(0).startswith("--") or m.group(0).startswith("/*"):
+            parts.append(raw[pos:m.start()])
+            pos = m.end()
+    parts.append(raw[pos:])
+    return "".join(parts)
+
+
+def _item_tokens(raw: str) -> list[str]:
+    return [t for t in _ITEM_TOKEN_RE.findall(raw)
+            if not t.startswith("--") and not t.startswith("/*")]
+
+
+def _tok_kind(tok: str) -> str:
+    if tok.startswith("'"):
+        return "string"
+    if tok[:1] in ('"', "`", "["):
+        return "ident"
+    if tok[:1].isdigit():
+        return "number"
+    if tok[:1].isalpha() or tok[:1] == "_":
+        return "word"
+    return "op"
+
+
+def _display_ident(tok: str) -> str:
+    v = tok.strip()
+    if ((v.startswith('"') and v.endswith('"')) or (v.startswith("`") and v.endswith("`"))
+            or (v.startswith("[") and v.endswith("]"))):
+        v = v[1:-1]
+    return v
+
+
+def _locate_select_list(masked_stmt: str, start_from: int = 0) -> Optional[tuple[int, int, int]]:
+    """Locate the top-level SELECT list: returns (select_pos, list_start, list_end)."""
+    depths = compute_depths(masked_stmt)
+    sel = None
+    for m in re.finditer(r"\bSELECT\b", masked_stmt, re.I):
+        if m.start() >= start_from and depths[m.start()] == 0:
+            sel = m
+            break
+    if sel is None:
+        return None
+    end = len(masked_stmt)
+    for m in _SELECT_LIST_END_RE.finditer(masked_stmt, sel.end()):
+        if depths[m.start()] == 0:
+            end = m.start()
+            break
+    i = sel.end()
+    while True:
+        mm = re.match(r"\s*(?:DISTINCT|ALL|UNIQUE)\b(?!\s*,)", masked_stmt[i:end], re.I)
+        if mm:
+            i += mm.end()
+            continue
+        mm = re.match(r"\s*TOP\s*(?:\(\s*\d+\s*\)|\d+)\s*(?:PERCENT\b)?", masked_stmt[i:end], re.I)
+        if mm:
+            i += mm.end()
+            continue
+        break
+    return sel.start(), i, end
+
+
+def _split_list_items(masked_stmt: str, start: int, end: int) -> list[tuple[int, int]]:
+    items: list[tuple[int, int]] = []
+    level = 0
+    a = start
+    for i in range(start, end):
+        ch = masked_stmt[i]
+        if ch == "(":
+            level += 1
+        elif ch == ")":
+            level = max(0, level - 1)
+        elif ch == "," and level == 0:
+            items.append((a, i))
+            a = i + 1
+    items.append((a, end))
+    return items
+
+
+def _parse_select_item(raw_item: str, masked_item: str) -> Optional[dict[str, Any]]:
+    """Return {"name","key","kind"} for one select-list item, or None for *."""
+    raw = raw_item.strip()
+    if not raw:
+        return None
+    if raw == "*" or re.fullmatch(rf"{_COL_IDENT}\s*\.\s*\*", raw):
+        return None
+    tokens = _item_tokens(raw_item)
+    if not tokens:
+        return None
+    last = tokens[-1]
+    last_kind = _tok_kind(last)
+    if last_kind in ("word", "ident") and len(tokens) >= 2:
+        if not (last_kind == "word" and last.upper() in _ALIAS_STOPWORDS):
+            prev = tokens[-2]
+            prev_kind = _tok_kind(prev)
+            prev_word = prev.upper() if prev_kind == "word" else ""
+            if prev_word == "AS":
+                name = _display_ident(last)
+                return {"name": name, "key": name.lower(), "kind": "alias"}
+            if (prev_kind in ("word", "ident", "string", "number") or prev == ")") \
+                    and prev_word != "COLLATE":
+                # 隐式别名：expr alias
+                name = _display_ident(last)
+                return {"name": name, "key": name.lower(), "kind": "alias"}
+    if re.fullmatch(rf"\s*{_COL_FULL_IDENT}\s*", masked_item):
+        idents = re.findall(_COL_IDENT, masked_item)
+        name = _display_ident(idents[-1])
+        return {"name": name, "key": name.lower(), "kind": "column"}
+    display = " ".join(_strip_sql_comments(raw_item).split())
+    return {"name": display, "key": " ".join(tokens).lower(), "kind": "expression"}
+
+
+def extract_output_columns(sql: str) -> dict[str, Any]:
+    """Extract the output column names of a single-statement SELECT.
+
+    Returns {"ok", "reason", "columns": [{"name","key","kind","line"}], "line"}.
+    Only the outermost SELECT list counts (UNION branches share the first
+    branch's names). Anything else — multi-statement, non-SELECT, SELECT * —
+    is reported as not ok: callers must not treat "unparsed" as "no change".
+    """
+    masked = mask_sql(sql)
+    spans = split_statements(masked)
+    if len(spans) != 1:
+        return {"ok": False, "columns": [], "line": 1,
+                "reason": f"脚本含 {len(spans)} 条语句，列名比对只支持单条 SELECT"}
+    start, end = spans[0]
+    stmt_m = masked[start:end]
+    cte_names, _ctes, main_start = parse_ctes(stmt_m)
+    first_kw, _ = _first_main_keyword(stmt_m, main_start if cte_names else 0)
+    if first_kw != "SELECT":
+        return {"ok": False, "columns": [], "line": line_at(sql, start),
+                "reason": f"主语句是 {first_kw}，列名比对只支持 SELECT"}
+    located = _locate_select_list(stmt_m, main_start if cte_names else 0)
+    if located is None:
+        return {"ok": False, "columns": [], "line": line_at(sql, start),
+                "reason": "未能定位顶层 SELECT 列表"}
+    sel_pos, list_start, list_end = located
+    sel_line = line_at(sql, start + sel_pos)
+    columns: list[dict[str, Any]] = []
+    for a, b in _split_list_items(stmt_m, list_start, list_end):
+        raw_item = sql[start + a:start + b]
+        masked_item = stmt_m[a:b]
+        info = _parse_select_item(raw_item, masked_item)
+        if info is None:
+            snippet = " ".join(_strip_sql_comments(raw_item).split())[:40]
+            return {"ok": False, "columns": [], "line": sel_line,
+                    "reason": f"选择列「{snippet}」无法静态确定输出列名（* / 别名.*）"}
+        lead = len(raw_item) - len(raw_item.lstrip())
+        info["line"] = line_at(sql, start + a + lead)
+        columns.append(info)
+    if not columns:
+        return {"ok": False, "columns": [], "line": sel_line, "reason": "SELECT 列表为空"}
+    return {"ok": True, "columns": columns, "line": sel_line, "reason": None}
+
+
+def compare_output_columns(baseline_sql: str, candidate_sql: str) -> dict[str, Any]:
+    """Compare output column names: baseline (user original / previous
+    version) vs candidate (rewritten / derived SQL).
+
+    missing:   baseline names absent from the candidate (renamed or dropped)
+    added:     names only in the candidate (appending columns is allowed)
+    reordered: matched columns changed relative position
+    """
+    base = extract_output_columns(baseline_sql)
+    cand = extract_output_columns(candidate_sql)
+    result: dict[str, Any] = {
+        "baseline_ok": base["ok"],
+        "candidate_ok": cand["ok"],
+        "baseline_reason": base["reason"],
+        "candidate_reason": cand["reason"],
+        "baseline_columns": [c["name"] for c in base["columns"]],
+        "candidate_columns": [c["name"] for c in cand["columns"]],
+        "missing": [],
+        "added": [],
+        "reordered": False,
+        "candidate_line": cand["line"],
+    }
+    if not (base["ok"] and cand["ok"]):
+        return result
+    remaining = list(range(len(cand["columns"])))
+    pairs: list[tuple[int, int]] = []
+    for bi, bc in enumerate(base["columns"]):
+        hit = next((j for j in remaining if cand["columns"][j]["key"] == bc["key"]), None)
+        if hit is None:
+            result["missing"].append(bc["name"])
+        else:
+            remaining.remove(hit)
+            pairs.append((bi, hit))
+    result["added"] = [cand["columns"][j]["name"] for j in remaining]
+    result["reordered"] = any(bi != ci for bi, ci in pairs)
+    return result
+
+
+# ---------------------------------------------------------------------------
 # Main audit engine
 # ---------------------------------------------------------------------------
 
@@ -970,6 +1213,7 @@ def audit_sql(
     intent: str = "execute",
     context: str | None = None,
     whitelist: Optional[dict[str, Optional[set[str]]]] = None,
+    baseline: str | None = None,
 ) -> AuditResult:
     """Audit SQL text.
 
@@ -978,6 +1222,10 @@ def audit_sql(
     whitelist: parsed whitelist entries (see load_whitelist). Matching WARN
     findings are moved to AuditResult.suppressed and do not affect the verdict;
     BLOCKED findings are never whitelisted.
+    baseline: optional baseline SQL (user's original script or the previous
+    generated version). Output column names/aliases are compared with it:
+    a missing/renamed baseline column is WARN COLUMN-NAME-DRIFT, and an
+    unparsable side is WARN COLUMN-NAME-UNPARSED (never a silent pass).
     """
     signals: list[str] = []
     if intent == "auto":
@@ -1012,6 +1260,52 @@ def audit_sql(
             if n not in notes:
                 notes.append(n)
 
+    column_check: Optional[dict[str, Any]] = None
+    if baseline is not None:
+        column_check = compare_output_columns(baseline, sql)
+        base_ok = column_check["baseline_ok"]
+        cand_ok = column_check["candidate_ok"]
+        if not (base_ok and cand_ok):
+            detail = []
+            if not base_ok:
+                detail.append("基线：" + str(column_check["baseline_reason"]))
+            if not cand_ok:
+                detail.append("派生脚本：" + str(column_check["candidate_reason"]))
+            findings.append(Finding(
+                level="WARN", rule="COLUMN-NAME-UNPARSED",
+                line=column_check.get("candidate_line", 1),
+                snippet=snippet_at(sql, 0, 140),
+                reason="无法提取输出列名做基线比对：" + "；".join(detail),
+                risk="列名比对没做成，无法确认改写/派生后的输出列名、别名是否与基线一致",
+                suggestions=["人工核对派生脚本的输出列名/别名与基线逐字一致（含大小写与列顺序）",
+                             "把基线与派生脚本都写成单条 SELECT（不用 SELECT *）后重新审计"]))
+        else:
+            if column_check["missing"]:
+                cand_cols = ", ".join(column_check["candidate_columns"][:10]) or "（无）"
+                added = column_check["added"]
+                reason = ("输出列名/别名与基线不一致：基线列 "
+                          + ", ".join(column_check["missing"][:10])
+                          + f" 在派生脚本中不存在（派生输出列：{cand_cols}"
+                          + (f"；新增列：{', '.join(added[:10])}" if added else "") + "）")
+                findings.append(Finding(
+                    level="WARN", rule="COLUMN-NAME-DRIFT",
+                    line=column_check.get("candidate_line", 1),
+                    snippet=snippet_at(sql, 0, 140),
+                    reason=reason,
+                    risk="列名/别名被改动：按旧列名取数的下游查询、导出、INSERT ... SELECT 或对账脚本会报错或对不上；"
+                         "用户未明确要求改写列名时属于擅自改名",
+                    suggestions=["恢复基线的列名/别名（含原大小写、别名与列顺序），新增列只追加在末尾后重新审计",
+                                 "确需改名：先给出「原名 → 新名」对照与原因，取得使用人员确认并写进注释",
+                                 "已确认的一次性改名：在白名单写整条 COLUMN-NAME-DRIFT 豁免"]))
+            if column_check["added"]:
+                notes.append("列名比对：派生脚本在基线列之外新增了列："
+                             + ", ".join(column_check["added"][:10]))
+            if column_check["reordered"]:
+                notes.append("列名比对：同名输出列的相对顺序与基线不同，请确认下游是否按位置取数")
+            if not column_check["missing"]:
+                notes.append("列名比对：基线输出列全部保留（"
+                             + ", ".join(column_check["baseline_columns"][:10]) + "）")
+
     # stable sort by line then level (BLOCKED first)
     level_order = {"BLOCKED": 0, "WARN": 1}
     findings.sort(key=lambda f: (f.line, level_order.get(f.level, 2), f.rule))
@@ -1042,6 +1336,7 @@ def audit_sql(
         findings=findings,
         notes=notes,
         suppressed=suppressed,
+        column_check=column_check,
     )
 
 
@@ -1279,6 +1574,10 @@ def main(argv: Optional[list[str]] = None) -> int:
                              "一致返回 0，不一致或缺失返回 2")
     parser.add_argument("--write-evidence", metavar="JSONL",
                         help="把本次审计结果（含正文 sha256、时间、退出码）追加为该 JSONL 文件的一行")
+    parser.add_argument("--baseline", metavar="PATH",
+                        help="基线 SQL 文件（用户原脚本或上一版生成脚本）：比对输出列名/别名，"
+                             "基线列在派生脚本中缺失或改名 → WARN COLUMN-NAME-DRIFT；"
+                             "任一侧无法静态提取 → WARN COLUMN-NAME-UNPARSED")
     args = parser.parse_args(argv)
 
     if not (args.file or args.sql or args.command):
@@ -1349,7 +1648,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     if args.intent == "auto" and not context:
         intent = "execute"  # no context: conservative default
 
-    result = audit_sql(sql, intent=intent, context=context, whitelist=whitelist)
+    baseline_sql: Optional[str] = None
+    if args.baseline:
+        _base_banner, baseline_sql = split_banner(read_sql_input(args.baseline, None))
+
+    result = audit_sql(sql, intent=intent, context=context, whitelist=whitelist,
+                       baseline=baseline_sql)
     if wl_path is not None:
         result.notes.append(f"白名单：{wl_path}")
     header = build_header(result, args.file, body_sha256=digest) \

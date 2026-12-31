@@ -1177,5 +1177,267 @@ class CliV04Tests(unittest.TestCase):
         self.assertEqual(data["suppressed"], [])
 
 
+class ColumnExtractTests(unittest.TestCase):
+    def test_explicit_implicit_alias_qualified_column_and_bare_column(self):
+        r = audit_sql.extract_output_columns("SELECT a AS x, b y, t.c, d FROM t")
+        self.assertTrue(r["ok"], r)
+        self.assertEqual([c["name"] for c in r["columns"]], ["x", "y", "c", "d"])
+        self.assertEqual([c["kind"] for c in r["columns"]],
+                         ["alias", "alias", "column", "column"])
+        self.assertEqual([c["line"] for c in r["columns"]], [1, 1, 1, 1])
+
+    def test_select_modifiers_are_skipped(self):
+        for mod in ("DISTINCT", "ALL", "UNIQUE", "DISTINCT TOP 10", "TOP (5) PERCENT"):
+            r = audit_sql.extract_output_columns(f"SELECT {mod} a AS x, b FROM t")
+            self.assertTrue(r["ok"], (mod, r))
+            self.assertEqual([c["name"] for c in r["columns"]], ["x", "b"], mod)
+
+    def test_cte_main_select_list_wins(self):
+        r = audit_sql.extract_output_columns(
+            "WITH c AS (SELECT a AS inner_name, b FROM t WHERE 1 = 1)\n"
+            "SELECT inner_name, b AS bee FROM c")
+        self.assertTrue(r["ok"], r)
+        self.assertEqual([c["name"] for c in r["columns"]], ["inner_name", "bee"])
+        self.assertEqual([c["line"] for c in r["columns"]], [2, 2])
+
+    def test_union_uses_first_branch_names(self):
+        r = audit_sql.extract_output_columns("SELECT a AS x FROM t UNION SELECT b FROM u")
+        self.assertTrue(r["ok"], r)
+        self.assertEqual([c["name"] for c in r["columns"]], ["x"])
+
+    def test_unaliased_expression_uses_normalized_text(self):
+        r = audit_sql.extract_output_columns("SELECT COUNT(*), a + 1 FROM t")
+        self.assertTrue(r["ok"], r)
+        self.assertEqual([c["name"] for c in r["columns"]], ["COUNT(*)", "a + 1"])
+        self.assertEqual([c["kind"] for c in r["columns"]], ["expression", "expression"])
+
+    def test_chinese_and_quoted_identifiers(self):
+        r = audit_sql.extract_output_columns(
+            'SELECT 金额, 客商名称 AS name, t.余额, "数量" FROM t')
+        self.assertTrue(r["ok"], r)
+        self.assertEqual([c["name"] for c in r["columns"]],
+                         ["金额", "name", "余额", "数量"])
+
+    def test_cast_collate_case_are_not_implicit_aliases(self):
+        r = audit_sql.extract_output_columns(
+            "SELECT CAST(a AS INT), CASE WHEN a = 1 THEN 'y' ELSE 'n' END, "
+            "a COLLATE utf8mb4_bin FROM t")
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(len(r["columns"]), 3)
+        self.assertEqual([c["kind"] for c in r["columns"]],
+                         ["expression", "expression", "expression"])
+
+    def test_comments_and_commas_inside_literals_or_parens(self):
+        r = audit_sql.extract_output_columns(
+            "SELECT a AS x, /* c, d */ COALESCE(b, 0) AS b0, 'x, y' AS s\n"
+            "FROM t WHERE note = 'FROM'")
+        self.assertTrue(r["ok"], r)
+        self.assertEqual([c["name"] for c in r["columns"]], ["x", "b0", "s"])
+
+    def test_select_star_is_unparsed(self):
+        for sql in ("SELECT * FROM t", "SELECT t.* FROM t"):
+            r = audit_sql.extract_output_columns(sql)
+            self.assertFalse(r["ok"], sql)
+            self.assertIn("无法静态确定", r["reason"])
+
+    def test_multi_statement_and_non_select_are_unparsed(self):
+        r = audit_sql.extract_output_columns("SELECT a FROM t; SELECT b FROM u")
+        self.assertFalse(r["ok"])
+        self.assertIn("2 条语句", r["reason"])
+        r = audit_sql.extract_output_columns("UPDATE t SET a = 1")
+        self.assertFalse(r["ok"])
+        self.assertIn("UPDATE", r["reason"])
+
+
+class ColumnCompareTests(unittest.TestCase):
+    def test_renamed_alias_is_missing_and_added(self):
+        r = audit_sql.compare_output_columns("SELECT a AS x, b FROM t",
+                                             "SELECT a AS y, b FROM t")
+        self.assertEqual(r["missing"], ["x"])
+        self.assertEqual(r["added"], ["y"])
+        self.assertFalse(r["reordered"])
+
+    def test_appended_column_is_not_drift(self):
+        r = audit_sql.compare_output_columns("SELECT a AS x, b FROM t",
+                                             "SELECT a AS x, b, c FROM t")
+        self.assertEqual(r["missing"], [])
+        self.assertEqual(r["added"], ["c"])
+
+    def test_reorder_reported_without_drift(self):
+        r = audit_sql.compare_output_columns("SELECT a AS x, b FROM t",
+                                             "SELECT b, a AS x FROM t")
+        self.assertEqual(r["missing"], [])
+        self.assertTrue(r["reordered"])
+
+    def test_case_and_quoting_do_not_matter(self):
+        r = audit_sql.compare_output_columns('SELECT a AS "x" FROM t',
+                                             "SELECT b AS X FROM t")
+        self.assertEqual(r["missing"], [])
+        self.assertEqual(r["added"], [])
+
+    def test_duplicate_names_are_multiset(self):
+        r = audit_sql.compare_output_columns("SELECT a, a FROM t", "SELECT a FROM t")
+        self.assertEqual(r["missing"], ["a"])
+        r = audit_sql.compare_output_columns("SELECT a, a FROM t", "SELECT a, a, a FROM t")
+        self.assertEqual(r["missing"], [])
+        self.assertEqual(r["added"], ["a"])
+
+    def test_unparsed_baseline_or_candidate_is_flagged(self):
+        r = audit_sql.compare_output_columns("SELECT * FROM t", "SELECT a FROM t")
+        self.assertFalse(r["baseline_ok"])
+        self.assertTrue(r["candidate_ok"])
+        r = audit_sql.compare_output_columns("SELECT a FROM t", "SELECT a FROM t; SELECT 1")
+        self.assertTrue(r["baseline_ok"])
+        self.assertFalse(r["candidate_ok"])
+
+    def test_unaliased_expression_change_reported(self):
+        r = audit_sql.compare_output_columns("SELECT a + 1 FROM t", "SELECT a + 2 FROM t")
+        self.assertEqual(r["missing"], ["a + 1"])
+        self.assertEqual(r["added"], ["a + 2"])
+
+
+class BaselineAuditTests(unittest.TestCase):
+    BASE = "SELECT a AS x, b FROM t WHERE dayidx = '2026-12-22'"
+
+    def test_renamed_output_column_warns(self):
+        cand = "SELECT a AS y, b FROM t WHERE dayidx = '2026-12-22'"
+        r = audit_sql.audit_sql(cand, intent="output", baseline=self.BASE)
+        self.assertEqual(r.verdict, "WARN")
+        self.assertIn("COLUMN-NAME-DRIFT", codes(r))
+        data = r.to_dict()
+        self.assertEqual(data["column_check"]["missing"], ["x"])
+        self.assertEqual(data["column_check"]["added"], ["y"])
+        self.assertEqual(data["column_check"]["baseline_columns"], ["x", "b"])
+        self.assertEqual(data["column_check"]["candidate_columns"], ["y", "b"])
+        drift = next(f for f in r.findings if f.rule == "COLUMN-NAME-DRIFT")
+        self.assertEqual(drift.level, "WARN")
+        self.assertIn("x", drift.reason)
+
+    def test_identical_columns_pass_with_note(self):
+        r = audit_sql.audit_sql(self.BASE, intent="output", baseline=self.BASE)
+        self.assertEqual(r.verdict, "PASS", r.notes)
+        self.assertNotIn("COLUMN-NAME-DRIFT", codes(r))
+        self.assertTrue(any("基线输出列全部保留" in n for n in r.notes), r.notes)
+        self.assertIsNotNone(r.to_dict().get("column_check"))
+
+    def test_added_column_is_allowed_and_noted(self):
+        cand = "SELECT a AS x, b, c FROM t WHERE dayidx = '2026-12-22'"
+        r = audit_sql.audit_sql(cand, intent="output", baseline=self.BASE)
+        self.assertEqual(r.verdict, "PASS", r.notes)
+        self.assertNotIn("COLUMN-NAME-DRIFT", codes(r))
+        self.assertTrue(any("新增了列" in n and "c" in n for n in r.notes), r.notes)
+
+    def test_reordered_note_but_no_drift(self):
+        cand = "SELECT b, a AS x FROM t WHERE dayidx = '2026-12-22'"
+        r = audit_sql.audit_sql(cand, intent="output", baseline=self.BASE)
+        self.assertNotIn("COLUMN-NAME-DRIFT", codes(r))
+        self.assertTrue(any("相对顺序" in n for n in r.notes), r.notes)
+
+    def test_no_baseline_omits_column_check(self):
+        r = audit_sql.audit_sql("SELECT a FROM t WHERE dayidx = '2026-12-22'",
+                                intent="output")
+        self.assertNotIn("column_check", r.to_dict())
+
+    def test_unparsed_side_is_warn_not_silent_pass(self):
+        r = audit_sql.audit_sql("SELECT a FROM t WHERE dayidx = '2026-12-22'",
+                                intent="output",
+                                baseline="SELECT * FROM t WHERE dayidx = '2026-12-22'")
+        self.assertEqual(r.verdict, "WARN")
+        self.assertIn("COLUMN-NAME-UNPARSED", codes(r))
+        self.assertFalse(r.to_dict()["column_check"]["baseline_ok"])
+
+        r = audit_sql.audit_sql("SELECT a FROM t WHERE dayidx = '2026-12-22'; SELECT 1",
+                                intent="output", baseline=self.BASE)
+        self.assertIn("COLUMN-NAME-UNPARSED", codes(r))
+        self.assertFalse(r.to_dict()["column_check"]["candidate_ok"])
+
+    def test_drift_can_be_whitelisted_but_blocked_cannot(self):
+        cand = "SELECT a AS y, b FROM t WHERE dayidx = '2026-12-22'"
+        r = audit_sql.audit_sql(cand, intent="output", baseline=self.BASE,
+                                whitelist={"COLUMN-NAME-DRIFT": None})
+        self.assertEqual(r.verdict, "PASS", r.notes)
+        self.assertIn("COLUMN-NAME-DRIFT", {f.rule for f in r.suppressed})
+        self.assertTrue(any("白名单已豁免" in n for n in r.notes), r.notes)
+
+    def test_output_column_stays_same_when_only_source_expression_changes(self):
+        cand = "SELECT a AS x, b FROM t WHERE dayidx = '2026-12-22'"
+        r = audit_sql.audit_sql(cand, intent="output",
+                                baseline="SELECT a AS x, b FROM t WHERE dayidx = '2026-12-22'")
+        self.assertEqual(r.verdict, "PASS", r.notes)
+
+
+class CliV05Tests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.script = str(SCRIPTS / "audit_sql.py")
+        self.base = self.tmp / "base.sql"
+        self.base.write_text(
+            "-- SQL-AUDIT: PASS [仅静态红线] 意图=output\n"
+            "-- 声明校验：python scripts/audit_sql.py --file base.sql --verify-header\n"
+            "-- 本声明由 sql-audit 生成，改动 SQL 后需重新审计\n\n"
+            "SELECT a AS x, b FROM t WHERE dayidx = '2026-12-22';\n",
+            encoding="utf-8")
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _run(self, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, self.script, *args],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=30,
+        )
+
+    def _cand(self, sql: str) -> Path:
+        p = self.tmp / "cand.sql"
+        p.write_text(sql, encoding="utf-8")
+        return p
+
+    def test_cli_baseline_drift_json_and_exit_1(self):
+        p = self._cand("SELECT a AS y, b FROM t WHERE dayidx = '2026-12-22';\n")
+        r = self._run("--file", str(p), "--intent", "output",
+                      "--baseline", str(self.base), "--json")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        data = json.loads(r.stdout)
+        self.assertEqual(data["verdict"], "WARN")
+        self.assertEqual(data["column_check"]["missing"], ["x"])
+        self.assertEqual(data["column_check"]["added"], ["y"])
+        self.assertIn("COLUMN-NAME-DRIFT", [f["rule"] for f in data["findings"]])
+
+    def test_cli_baseline_match_exit_0_without_drift(self):
+        p = self._cand("SELECT a AS x, b FROM t WHERE dayidx = '2026-12-22';\n")
+        r = self._run("--file", str(p), "--intent", "output",
+                      "--baseline", str(self.base), "--json")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        data = json.loads(r.stdout)
+        self.assertEqual(data["column_check"]["missing"], [])
+        self.assertNotIn("COLUMN-NAME-DRIFT", [f["rule"] for f in data["findings"]])
+
+    def test_cli_baseline_unparsed_is_warn_exit_1(self):
+        p = self._cand("SELECT * FROM t WHERE dayidx = '2026-12-22';\n")
+        r = self._run("--file", str(p), "--intent", "output",
+                      "--baseline", str(self.base), "--json")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        data = json.loads(r.stdout)
+        self.assertFalse(data["column_check"]["candidate_ok"])
+        self.assertIn("COLUMN-NAME-UNPARSED", [f["rule"] for f in data["findings"]])
+
+    def test_cli_baseline_whitelist_suppresses_drift(self):
+        p = self._cand("SELECT a AS y, b FROM t WHERE dayidx = '2026-12-22';\n")
+        wl = self.tmp / "wl.txt"
+        wl.write_text("COLUMN-NAME-DRIFT\n", encoding="utf-8")
+        r = self._run("--file", str(p), "--intent", "output",
+                      "--baseline", str(self.base), "--whitelist", str(wl))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("白名单已豁免", r.stdout)
+
+    def test_cli_baseline_missing_file_exit_3(self):
+        p = self._cand("SELECT a AS x, b FROM t WHERE dayidx = '2026-12-22';\n")
+        r = self._run("--file", str(p), "--intent", "output",
+                      "--baseline", str(self.tmp / "nope.sql"))
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

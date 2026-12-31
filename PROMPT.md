@@ -20,6 +20,7 @@
 5. 分级只有三档：PASS / WARN（需我确认，先给命中项、风险、拆分方案）/ BLOCKED（只给改法，是否执行由我决定）。任何 WARN 都不等于可以执行。
 6. 写操作、DDL、DCL 交我决定，必须附影响行数预估、事务边界（BEGIN/COMMIT/ROLLBACK）、备份与回滚方案。
 7. 交付 .sql 时在文件头写审计结论（结论 + 规则号 + 意图），并贴出审计输出；"output 通过"只证明写法合规，不代表可执行，执行前必须按 execute 重新审计。
+8. 列名保真：我给的 SQL 或你的上一版 SQL，在改写/派生时输出列名与别名一律保持原样，没有我明确要求不得改名、合并、调序已有列（新增列只能追加在末尾）；确需改名先给「原名 → 新名」对照并等我确认，不得静默改名。
 ```
 
 ---
@@ -52,6 +53,7 @@ output：
 - 可以用 WITH ... AS 分步，但同一张原表只扫一次：多日/多版本对比用 CASE WHEN 条件聚合，不要自连接或写多个多日 CTE。
 - 禁止笛卡尔积；不照抄某个数据库专属 hint（如 Oracle /*+ materialize */），有物化/内联差异时用注释写明。
 - 写操作脚本必须注明：预计影响行数、事务边界、备份与回滚方案；无 WHERE 的 UPDATE/DELETE 标注高风险。
+- 列名保真：改写我给的 SQL 或对我的上一版脚本继续派生/修改时，输出列名与别名一律保持原样（无论有无 AS），不得擅自改名、去别名、合并/拆分列或调换已有列序；新列只允许追加在末尾；表达式内部可改但输出列名必须逐字一致；确需改名先给出「原名 → 新名」逐列对照与理由，等我确认后才改。
 
 ## 3. 交付格式（每次都要）
 1) 先给审计结论：PASS / WARN（列命中规则号 + 原因 + 风险 + 可选改法）/ BLOCKED（列命中项 + 改法）。
@@ -65,6 +67,7 @@ output：
 ## 4. 纪律
 - 我催"先跑一下看看"也不跳过审计；BLOCKED 时只说明命中项、原因、风险与可选优化，由我决定。
 - 改写后的 SQL 必须重新审计，不得沿用旧结论。
+- 列名保真：改写/派生脚本不得擅自改输出列名或别名；改了要先说明并给「原名 → 新名」对照，由我确认。
 - 明确说明覆盖边界：只审计文本可见的 SQL；动态拼接、存储过程/函数内部、视图定义、触发器内部不覆盖；没挂钩子时不存在自动拦截，不得声称"已拦截"。
 - 目标库：<你的库类型>。
 ````
@@ -82,7 +85,8 @@ output：
 3. 交付 .sql 时用 --emit-header 打印声明，或 --header-out <副本> 生成带声明的副本（原文件不会被修改；副本统一 UTF-8 无 BOM，源文件是 GBK 且含中文字面量时先确认接收方编码）。
 4. --json 时以 verdict_label / execution_approved / requires_execute_audit 为准，approval_scope 恒为 static-redlines-only（不含行数、锁、权限、时长）。
 5. WARN/BLOCKED 时说明命中规则号、原因、风险与可选改法，等我决定；不要用"我人工看过了"替代审计器结论。
-6. 若钩子没挂上（没有 PreToolUse hook），明确告诉我：当前无自动拦截、无告警，只能逐条手动审计。可用 python "<SKILL_DIR>/scripts/sql_guard_hook.py" --command "<即将执行的命令>" --cwd <目录> 手动判定（0/1/2 即结论）。
+6. 改写我给的脚本或对上一版脚本做派生时，加 --baseline <原脚本> 重新审计：输出列名/别名一律保持原样，不得擅自改名（新列只追加末尾）；命中 COLUMN-NAME-DRIFT（基线列缺失/改名）或 COLUMN-NAME-UNPARSED（SELECT * / 多语句等无法静态比对）时要向我说明「原名 → 新名」对照并等我确认。
+7. 若钩子没挂上（没有 PreToolUse hook），明确告诉我：当前无自动拦截、无告警，只能逐条手动审计。可用 python "<SKILL_DIR>/scripts/sql_guard_hook.py" --command "<即将执行的命令>" --cwd <目录> 手动判定（0/1/2 即结论）。
 ````
 
 ---
@@ -112,6 +116,7 @@ Step 3 — deliver:
 4) If scripts/audit_sql.py is available, actually run it and paste its output and exit code (0=PASS, 1=WARN, 2=BLOCKED). A verbal "I audited it" does not count.
 
 Discipline: never skip the audit because the user is in a hurry; re-audit any rewritten SQL; state the coverage boundary (static text only — dynamic SQL, stored procedures, views and triggers are not covered; without a hook there is no automatic interception, and you must not claim there is).
+Column fidelity: when rewriting the user's SQL or deriving a new version of your own earlier SQL, keep every output column name and alias exactly as-is (with or without AS) — no renaming, no dropping an alias, no merging/splitting/reordering existing columns; new columns go at the end only; an expression's internals may change but its output name must not. If a rename is truly needed, first show an explicit old-name → new-name mapping and wait for confirmation; with scripts/audit_sql.py available, re-audit with `--baseline <original.sql>` (COLUMN-NAME-DRIFT / COLUMN-NAME-UNPARSED are WARNs that must be reported).
 ````
 
 ---
@@ -146,6 +151,8 @@ Discipline: never skip the audit because the user is in a hurry; re-audit any re
 
 4. output 路径：同一张原表只扫一次，多日对比用 CASE WHEN 条件聚合；禁笛卡尔积；交付的 .sql 带 SQL-AUDIT 声明头（结论 + 规则号 + 意图），并说明 output 通过不等于可执行。
 
+4.1 列名保真：改写【SQL 来源】里的 SQL、或对你自己上一版脚本继续派生/修改时，输出列名与别名必须保持原样（有无 AS 都不改），不得擅自改名、去别名、合并/拆分列或调换已有列序；新增列只追加在末尾；确需改名先给「原名 → 新名」逐列对照与理由，等我确认后再改。
+
 5. 回复：① 结论（PASS / OUTPUT_PASS / WARN / BLOCKED）与命中规则号；② WARN 给风险、可选改法与拆分方案，等我确认；③ BLOCKED 只给改法，不得改写后执行；④ 最后说明覆盖边界（只审文本可见 SQL；动态拼接、存储过程、视图与触发器内部不覆盖；没挂钩子时无自动拦截）。
 ```
 
@@ -165,7 +172,7 @@ Discipline: never skip the audit because the user is in a hurry; re-audit any re
 SQL：{{sqlInput}}
 目的：{{goal}}
 
-要求：先给三档结论（PASS / WARN / BLOCKED）与命中规则号；WARN 给风险、可选改法与拆分方案；BLOCKED 只给改法，不得改写后执行。execute 时只做单表、显式列、带过滤的小批量查询，数据拉回本机再关联聚合；output 时同一张原表只扫一次、多日对比用 CASE WHEN 条件聚合，交付的 .sql 带 SQL-AUDIT 声明头。最后说明覆盖边界。
+要求：先给三档结论（PASS / WARN / BLOCKED）与命中规则号；WARN 给风险、可选改法与拆分方案；BLOCKED 只给改法，不得改写后执行。execute 时只做单表、显式列、带过滤的小批量查询，数据拉回本机再关联聚合；output 时同一张原表只扫一次、多日对比用 CASE WHEN 条件聚合，交付的 .sql 带 SQL-AUDIT 声明头。改写或派生我的 SQL 时输出列名与别名保持原样，不得擅自改名（确需改名先给「原名 → 新名」对照等我确认）。最后说明覆盖边界。
 ```
 
 ### 5.3 变量必填性与空白兜底
@@ -197,4 +204,4 @@ SQL：{{sqlInput}}
 - **贴哪里**：极简版贴对话框第一条消息即可；标准版适合放进客户端的"系统提示词 / 自定义指令 / AGENTS.md / CLAUDE.md"；带脚本版只在能访问本仓库的机器上有意义。
 - **别把 `OUTPUT_PASS` 当执行许可**：它只说明脚本写法过了 output 规则，执行前必须按 execute 重新审计。
 - **提示词不等于门禁**：模板能提高"AI 先审计"的概率，不能保证它真的不去执行。需要确定性保障时，用只读账号（L0）、统一执行器（L1）或钩子（见 `hooks/README.md`）。
-- **规则会演进**：本模板对应 SKILL.md v0.2.0；技能升级后以 `SKILL.md` 与 `scripts/audit_sql.py` 的实际行为为准。
+- **规则会演进**：本模板对应 SKILL.md v0.5.0；技能升级后以 `SKILL.md` 与 `scripts/audit_sql.py` 的实际行为为准。
